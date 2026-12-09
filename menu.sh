@@ -115,25 +115,30 @@ do_upgrade() {
 
 do_uninstall() {
     need_root || return
-    local c k
+    local c kv ks
     read -p "确定卸载视频分享吗? 程序会被删掉 [y/N]: " c
     [ "$c" != "y" ] && [ "$c" != "Y" ] && { echo "已取消"; return; }
-    echo "服务器上的视频资料怎么办?"
-    echo "  1) 保留视频和设置 (默认, 只删程序)"
-    echo "  2) 全部删除 (视频、封面、设置都删掉)"
-    read -p "请选择 [1/2, 默认 1]: " k
+    echo "服务器上的东西怎么办? (都默认保留)"
+    echo "  视频文件: 视频、封面"
+    echo "  用户设置: 密码、成员、网站名字、UUID、标签、端口"
+    read -p "视频文件: 1) 保留  2) 删除 [1/2, 默认 1]: " kv
+    read -p "用户设置: 1) 保留  2) 删除 [1/2, 默认 1]: " ks
     systemctl stop "$SERVICE" 2>/dev/null || true
     systemctl disable "$SERVICE" 2>/dev/null || true
     rm -f "/etc/systemd/system/$SERVICE.service"
     systemctl daemon-reload 2>/dev/null || true
     rm -rf "$APP_DIR/app.py" "$APP_DIR/static" "$APP_DIR/venv" "$APP_DIR/requirements.txt" "$APP_DIR/menu.sh" "$APP_DIR/install.sh" "$APP_DIR/uninstall.sh" "$APP_DIR/README.md" "$APP_DIR/VERSION"
     rm -f "$BINDIR/fv" "$BINDIR/sp"  # 旧命令一起清理
-    if [ "$k" = "2" ]; then
+    [ "$kv" = "2" ] && { rm -rf "$APP_DIR/data/videos" "$APP_DIR/data/thumbs"; printf '[]' > "$APP_DIR/data/videos.json" 2>/dev/null || true; }
+    [ "$ks" = "2" ] && rm -f "$APP_DIR/data/config.json"
+    if [ "$kv" = "2" ] && [ "$ks" = "2" ]; then
         rm -rf "$APP_DIR/data"
         rmdir "$APP_DIR" 2>/dev/null || true
-        echo "已卸载, 视频资料也删掉了."
+        echo "已卸载, 视频和设置都删掉了."
     else
-        echo "已卸载. 视频还在 $APP_DIR/data/videos, 不要了就 rm -rf $APP_DIR"
+        echo "已卸载."
+        [ "$kv" != "2" ] && echo "视频保留在 $APP_DIR/data/videos"
+        [ "$ks" != "2" ] && echo "用户设置保留在 $APP_DIR/data/config.json"
     fi
     echo "记得在 port-guard 里把 8090 端口的放行删掉."
 }

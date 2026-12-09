@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.9 - 自拍视频家庭分享
+视频分享 v1.10 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.9"
+VERSION = "v1.10"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -916,7 +916,7 @@ def admin_settings():
     {fam_field}
     <label>管理密码（不改留空）<span class="muted small">改完后要重新登录</span><input type="password" name="admin_password" placeholder="留空 = 不改"></label>
     <button class="btn big">保存设置</button></form>
-    <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里）或菜单里选 6，会停掉服务、删掉程序，并问你要不要保留视频资料：选保留就只删程序，选删除就连视频一起删掉。</p>
+    <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里）或菜单里选 6，会停掉服务、删掉程序，并分别问视频文件和用户设置（密码、成员、网站名字、UUID）要不要保留，都默认保留。</p>
     </div>"""
     return page("系统设置", body)
 
