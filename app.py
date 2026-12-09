@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.8 - 自拍视频家庭分享
+视频分享 v1.9 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.8"
+VERSION = "v1.9"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -625,6 +625,7 @@ def admin_home():
     <a class="mitem" href="/admin/tags"><b>标签管理</b><span>自己建标签，没填标签的视频都归到大类</span></a>
     <a class="mitem" href="/admin/members"><b>成员管理</b><span>给家里人建名字和密码；删人、改密码后那人立刻进不来</span></a>
     <a class="mitem" href="/admin/visibility"><b>成员可见</b><span>看每个人能看哪些视频，随时调整</span></a>
+    <a class="mitem" href="/admin/backup"><b>备份数据</b><span>下载到手机/电脑，或存在服务器指定目录</span></a>
     <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改管理密码、改域名端口、开关下载</span></a>
     <a class="mitem" href="/admin/migrate"><b>迁移备份</b><span>导出整包、导入恢复、换服务器</span></a>
     </div>"""
@@ -915,7 +916,7 @@ def admin_settings():
     {fam_field}
     <label>管理密码（不改留空）<span class="muted small">改完后要重新登录</span><input type="password" name="admin_password" placeholder="留空 = 不改"></label>
     <button class="btn big">保存设置</button></form>
-    <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里），会停掉服务、删掉程序；视频默认保留在 /opt/video-share/data/videos 里，确认不要了再手动删。</p>
+    <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里）或菜单里选 6，会停掉服务、删掉程序，并问你要不要保留视频资料：选保留就只删程序，选删除就连视频一起删掉。</p>
     </div>"""
     return page("系统设置", body)
 
@@ -947,6 +948,10 @@ def migrate():
 @admin_required
 def export_all():
     path = os.path.join(DATA, "video-share-backup.tar.gz")
+    _build_backup(path)
+    return send_file(path, as_attachment=True, download_name=f"video-share-backup-{datetime.now().strftime('%Y%m%d')}.tar.gz")
+
+def _build_backup(path):
     with tarfile.open(path, "w:gz") as tar:
         for name in ["config.json", "videos.json"]:
             p = os.path.join(DATA, name)
@@ -954,7 +959,42 @@ def export_all():
                 tar.add(p, arcname=name)
         tar.add(VIDEOS_DIR, arcname="videos")
         tar.add(THUMBS_DIR, arcname="thumbs")
-    return send_file(path, as_attachment=True, download_name=f"video-share-backup-{datetime.now().strftime('%Y%m%d')}.tar.gz")
+
+@app.route("/admin/backup", methods=["GET", "POST"])
+@admin_required
+def admin_backup():
+    vs = load_videos()
+    total = sum(v.get("size", 0) for v in vs)
+    msg = ""
+    saved = ""
+    if request.method == "POST":
+        d = request.form.get("dir", "").strip() or "/root"
+        if not d.startswith("/"):
+            msg = "目录要写绝对路径, 比如 /root, 不能写相对路径。"
+        else:
+            d = os.path.abspath(d)
+            try:
+                os.makedirs(d, exist_ok=True)
+                name = f"video-share-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.tar.gz"
+                path = os.path.join(d, name)
+                _build_backup(path)
+                saved = f"备份好了: {path} ({fmt_size(os.path.getsize(path))})"
+            except Exception as e:
+                msg = f"备份失败: {e}"
+    body = f"""<div class="card"><h1>备份数据</h1>
+    <div class="stat"><span>视频 {len(vs)} 个 · {fmt_size(total)}</span></div>
+    <h2>下载到手机/电脑</h2>
+    <p class="muted">含全部视频、成员、密码、设置。点下载后, 文件存到手机/电脑的下载文件夹; 下载时浏览器会问存到哪个文件夹, 也可以在浏览器设置里改默认下载目录。网页不能直接写手机/电脑的任意文件夹。</p>
+    <p><a class="btn" href="/admin/export">下载备份</a></p>
+    <h2>保存在服务器上</h2>
+    <p class="muted">和菜单里备份数据一样, 把整包存在服务器指定目录, 文件名带日期时间。</p>
+    <form method="post"><label>服务器上的目录<input name="dir" value="/root"></label>
+    <button class="btn">存在服务器上</button></form>
+    {f'<p class="ok">{saved}</p>' if saved else ''}
+    {f'<p class="err">{msg}</p>' if msg else ''}
+    <p class="muted small">换服务器: 下载备份, 新服务器装好程序后在 <a href="/admin/migrate">迁移备份</a> 里导入恢复。</p>
+    </div>"""
+    return page("备份数据", body)
 
 @app.route("/admin/export-config")
 @admin_required

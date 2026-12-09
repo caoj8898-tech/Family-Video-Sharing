@@ -1,18 +1,18 @@
 #!/bin/bash
-# 视频分享 v1.8 安装脚本 - 在 DD 上跑
-# 用法: 解压后 cd family-video-sharing-v1.8 && bash install.sh
+# 视频分享 v1.9 安装脚本 - 在 DD 上跑
+# 用法: 解压后 cd family-video-sharing-v1.9 && bash install.sh
 # 仓库: https://github.com/caoj8898-tech/Family-Video-Sharing
 set -e
 cd "$(dirname "$0")"
 APP_DIR=/opt/video-share
 PORT=8090
-echo "== 视频分享 v1.8 安装 =="
+echo "== 视频分享 v1.9 安装 =="
 if [ "$(id -u)" != "0" ]; then echo "请用 root 跑: sudo bash install.sh"; exit 1; fi
 apt-get update -qq 2>/dev/null || true
 apt-get install -y -qq python3 python3-venv python3-pip ffmpeg unzip curl 2>/dev/null || yum install -y python3 ffmpeg unzip curl 2>/dev/null || true
 mkdir -p "$APP_DIR"
 cp -r app.py requirements.txt static menu.sh uninstall.sh README.md "$APP_DIR/"
-echo "v1.8" > "$APP_DIR/VERSION"
+echo "v1.9" > "$APP_DIR/VERSION"
 chmod +x "$APP_DIR/menu.sh" "$APP_DIR/uninstall.sh"
 cp "$APP_DIR/menu.sh" /usr/local/bin/fv && chmod +x /usr/local/bin/fv
 rm -f /usr/local/bin/sp  # 旧命令清理
@@ -23,7 +23,7 @@ python3 -m venv "$APP_DIR/venv" 2>/dev/null || python3 -m venv --without-pip "$A
 "$APP_DIR/venv/bin/pip" install -q -r "$APP_DIR/requirements.txt"
 cat > /etc/systemd/system/video-share.service <<EOF
 [Unit]
-Description=视频分享 v1.8
+Description=视频分享 v1.9
 After=network.target
 [Service]
 Type=simple
