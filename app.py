@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.5 - 自拍视频家庭分享
+视频分享 v1.6 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.5"
+VERSION = "v1.6"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -243,13 +243,12 @@ def _check_session():
     return None
 
 def can_view(v):
-    # 管理员和旧家人密码(过渡期)能看全部; 成员只能看公开的和指定给自己的.
+    # 管理员和旧家人密码(过渡期)能看全部; 成员只能看明确指定给自己的, 没勾谁都看不见.
     r = role()
     if r in ("admin", "viewer"):
         return True
     if r == "member":
-        vt = v.get("visible_to") or []
-        return (not vt) or (session.get("user") in vt)
+        return session.get("user") in (v.get("visible_to") or [])
     return False
 
 def ensure_visible_to(v):
@@ -262,7 +261,7 @@ def member_names():
 
 def vis_label(v):
     vt = v.get("visible_to") or []
-    return "全部可见" if not vt else "仅：" + "、".join(vt)
+    return "仅管理员可见" if not vt else "仅：" + "、".join(vt)
 
 # ---------- templates ----------
 BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -593,9 +592,9 @@ def upload():
     _members = member_names()
     if _members:
         _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}"> 仅 {n} 能看</label>' for n in _members)
-        vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">都不勾 = 全部可见；勾了谁，就只有被勾的人能看（管理员都能看）。</p>{_boxes}</fieldset>'
+        vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
-        vis_html = '<p class="muted small">还没加成员：现在传的视频全部可见。去 管理 → 成员管理 里加人之后，上传时就能指定谁能看。</p>'
+        vis_html = '<p class="muted small">还没加成员：现在传的视频只有管理员能看。去 管理 → 成员管理 里加人之后，在视频管理或成员可见里指定谁能看。</p>'
     body = f"""<div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，不转码，传完家里人就能看。单个文件建议 2GB 以内。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data"><label>视频文件<input type="file" name="video" accept="video/*" required></label>
@@ -728,12 +727,11 @@ def admin_members():
                 save_config(cfg)
                 return redirect("/admin/members")
     vs = load_videos()
-    pub = sum(1 for v in vs if not (v.get("visible_to") or []))
     rows = ""
     for m in members:
         n = m["name"]
-        cnt = sum(1 for v in vs if (not (v.get("visible_to") or [])) or (n in (v.get("visible_to") or [])))
-        rows += f"""<div class="vrow"><div><b>{n}</b><br><span class="muted">能看 {cnt} 个视频（全部可见 {pub} 个 + 指定给他 {cnt - pub} 个）</span></div>
+        cnt = sum(1 for v in vs if n in (v.get("visible_to") or []))
+        rows += f"""<div class="vrow"><div><b>{n}</b><br><span class="muted">能看 {cnt} 个视频</span></div>
         <div class="vrow-act"><form method="post" class="inline"><input type="hidden" name="action" value="chpass"><input type="hidden" name="name" value="{n}">
         <input type="password" name="password" placeholder="新密码，至少4位" style="width:130px" required><button class="btn small">改密码</button></form>
         <form method="post" class="inline" onsubmit="return confirm('确定删除 {n} 吗？他立刻进不来，正在看的页面 10 秒内自动退回登录页。')"><input type="hidden" name="action" value="del"><input type="hidden" name="name" value="{n}"><button class="btn small danger">删除</button></form></div></div>"""
@@ -761,8 +759,6 @@ def admin_visibility():
         if name in names:
             for v in vs:
                 vt = v.get("visible_to") or []
-                if not vt:
-                    continue  # 全部可见的视频这里不动, 要限制先去视频管理改成仅指定成员
                 if v["id"] in want:
                     if name not in vt:
                         vt.append(name)
@@ -778,21 +774,19 @@ def admin_visibility():
         return page("成员可见", """<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
         <div class="empty">还没加成员。先去 <a href="/admin/members">成员管理</a> 加人，加好再回来调每人能看哪些视频。</div>""")
     tabs = " · ".join(f'<a href="/admin/visibility?user={n}"><b>{n}</b></a>' if n == cur else f'<a href="/admin/visibility?user={n}">{n}</a>' for n in names)
-    pub = sum(1 for v in vs if not (v.get("visible_to") or []))
-    mine = sum(1 for v in vs if (not (v.get("visible_to") or [])) or (cur in (v.get("visible_to") or [])))
+    mine = sum(1 for v in vs if cur in (v.get("visible_to") or []))
     rows = ""
     for v in vs:
         vt = v.get("visible_to") or []
-        if not vt:
-            rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">全部可见</span></div><div class="vrow-act"><label class="check"><input type="checkbox" checked disabled> 能看</label></div></div>"""
-        else:
-            chk = "checked" if cur in vt else ""
-            rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">仅：{"、".join(vt)}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
+        chk = "checked" if cur in vt else ""
+        _who = "、".join(vt) if vt else "谁都看不见"
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">能看：{_who}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
-    <p class="muted">看每个人能看哪些视频，随时勾选调整，保存立即生效。全部可见的视频人人都能看，这里改不了；想限制某个人看，先去 视频管理 把那个视频改成仅指定成员可见，再回来勾。</p>
+    <p class="muted">看每个人能看哪些视频，随时勾选调整，保存立即生效。不勾的视频谁都看不见；勾了谁，就只有被勾的人能看。</p>
     <p>{tabs}</p>
-    <p class="muted">{cur} 现在能看 {mine} 个视频（全部可见 {pub} 个 + 指定给他 {mine - pub} 个）。</p>
+    <p class="muted">{cur} 现在能看 {mine} 个视频。</p>
     <form method="post"><input type="hidden" name="member" value="{cur}">
+    <p><button type="button" class="btn small ghost" onclick="document.querySelectorAll('input[name=vid]').forEach(c=>c.checked=true)">全选</button></p>
     {rows or '<div class="empty">还没有视频。</div>'}
     <p><button class="btn big">保存 {cur} 的可见范围</button></p></form>"""
     return page("成员可见", body)
@@ -848,7 +842,7 @@ def admin_videos():
         <form method="post" class="inline"><input type="hidden" name="action" value="rename"><input type="hidden" name="id" value="{v['id']}">
         <input name="title" value="{v['title']}"><input name="tag" list="taglist" value="{v.get('tag', GENERAL_TAG)}" style="width:110px"><button class="btn small">改名/改标签</button></form>
         <form method="post" class="inline"><input type="hidden" name="action" value="visibility"><input type="hidden" name="id" value="{v['id']}">
-        <span class="muted small">谁能看（都不勾 = 全部可见）：</span>{_boxes}<button class="btn small">保存可见范围</button></form></div>
+        <span class="muted small">谁能看（都不勾 = 谁都看不见）：</span>{_boxes}<button class="btn small">保存可见范围</button></form></div>
         <div class="vrow-act"><a class="btn small ghost" href="/play/{v['id']}">播放</a>
         <form method="post" class="inline" onsubmit="return confirm('确定删除这个视频吗？家里人就看不到了。')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{v['id']}"><button class="btn small danger">删除</button></form></div></div>"""
     _opts = "".join(f'<option value="{x}">' for x in load_tags())
