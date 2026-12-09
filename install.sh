@@ -14,7 +14,8 @@ mkdir -p "$APP_DIR"
 cp -r app.py requirements.txt static menu.sh uninstall.sh README.md "$APP_DIR/"
 echo "v1.4" > "$APP_DIR/VERSION"
 chmod +x "$APP_DIR/menu.sh" "$APP_DIR/uninstall.sh"
-cp "$APP_DIR/menu.sh" /usr/local/bin/sp && chmod +x /usr/local/bin/sp
+cp "$APP_DIR/menu.sh" /usr/local/bin/fv && chmod +x /usr/local/bin/fv
+rm -f /usr/local/bin/sp  # 旧命令清理
 mkdir -p "$APP_DIR/data/videos" "$APP_DIR/data/thumbs"
 # 已有数据不覆盖: 只在没有配置时才全新安装
 if [ ! -f "$APP_DIR/data/config.json" ]; then echo "首次安装,稍后打开网页设密码"; fi
@@ -42,9 +43,9 @@ echo ""
 echo "安装完成."
 echo "1) 防火墙放行: 跑 portguard, 菜单 4 手动放行, 填 $PORT 保存"
 echo "   (没放行的话外面打不开, 本机 curl 能通也不代表外面能通)"
-echo "2) 浏览器打开: http://107.174.123.59:$PORT/"
+echo "2) 浏览器打开: http://$(hostname -I | awk '{print $1}'):$PORT/"
 echo "3) 第一次打开会让你设: 网站名字 / 家人密码 / 管理密码 / 登录地址 UUID (点随机生成)"
 echo "4) 以后改域名、改密码、换服务器, 都在网页右上角 管理 -> 迁移备份 里做"
-echo "菜单: sp  (状态/重启/升级/备份/登录地址/一键卸载)"
+echo "菜单: fv  (状态/重启/升级/备份/登录地址/一键卸载)"
 echo "状态: systemctl status video-share"
 echo "日志: journalctl -u video-share -f"

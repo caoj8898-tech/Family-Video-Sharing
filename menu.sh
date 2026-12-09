@@ -1,6 +1,6 @@
 #!/bin/bash
-# 视频分享 VPS 菜单 - 命令: sp
-# 装好后在服务器上跑 sp 就进菜单
+# 视频分享 VPS 菜单 - 命令: fv
+# 装好后在服务器上跑 fv 就进菜单
 APP_DIR="${VS_DIR:-/opt/video-share}"
 BINDIR="${VS_BINDIR:-/usr/local/bin}"
 SERVICE="video-share"
@@ -9,7 +9,7 @@ RAW_BASE="${VS_RAW:-https://raw.githubusercontent.com/$REPO/main}"
 BACKUP_DIR="${VS_BACKUP_DIR:-/root}"
 
 need_root() {
-    if [ "$(id -u)" != "0" ]; then echo "请用 root 跑: sudo sp"; return 1; fi
+    if [ "$(id -u)" != "0" ]; then echo "请用 root 跑: sudo fv"; return 1; fi
     return 0
 }
 
@@ -91,7 +91,8 @@ do_upgrade() {
     cp "$src/app.py" "$src/requirements.txt" "$src/menu.sh" "$src/uninstall.sh" "$src/README.md" "$src/VERSION" "$APP_DIR/" 2>/dev/null
     rm -rf "$APP_DIR/static" && cp -r "$src/static" "$APP_DIR/"
     chmod +x "$APP_DIR/menu.sh" "$APP_DIR/uninstall.sh"
-    cp "$APP_DIR/menu.sh" "$BINDIR/sp" && chmod +x "$BINDIR/sp"
+    cp "$APP_DIR/menu.sh" "$BINDIR/fv" && chmod +x "$BINDIR/fv"
+    rm -f "$BINDIR/sp"  # 旧命令清理
     "$APP_DIR/venv/bin/pip" install -q -r "$APP_DIR/requirements.txt" 2>/dev/null || echo "pip 装依赖失败, 先继续, 重启后看状态"
     systemctl restart "$SERVICE"
     sleep 2
@@ -103,7 +104,7 @@ do_upgrade() {
         echo "升级后网页没响应, 回滚到旧版..."
         for f in app.py requirements.txt menu.sh uninstall.sh README.md VERSION; do [ -e "$tmp/backup/$f" ] && cp -r "$tmp/backup/$f" "$APP_DIR/"; done
         [ -d "$tmp/backup/static" ] && { rm -rf "$APP_DIR/static"; cp -r "$tmp/backup/static" "$APP_DIR/"; }
-        cp "$APP_DIR/menu.sh" "$BINDIR/sp" 2>/dev/null
+        cp "$APP_DIR/menu.sh" "$BINDIR/fv" 2>/dev/null
         systemctl restart "$SERVICE"
         echo "已回滚到 $cur, 看日志: journalctl -u $SERVICE -f"
     fi
@@ -120,7 +121,7 @@ do_uninstall() {
     rm -f "/etc/systemd/system/$SERVICE.service"
     systemctl daemon-reload 2>/dev/null || true
     rm -rf "$APP_DIR/app.py" "$APP_DIR/static" "$APP_DIR/venv" "$APP_DIR/requirements.txt" "$APP_DIR/menu.sh" "$APP_DIR/uninstall.sh" "$APP_DIR/README.md" "$APP_DIR/VERSION"
-    rm -f "$BINDIR/sp"
+    rm -f "$BINDIR/fv" "$BINDIR/sp"  # 旧命令一起清理
     echo "已卸载. 视频还在 $APP_DIR/data/videos, 不要了就 rm -rf $APP_DIR"
     echo "记得在 port-guard 里把 8090 端口的放行删掉."
 }
