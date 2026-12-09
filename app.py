@@ -433,7 +433,7 @@ def admin_required(fn):
         if s == "login":
             return redirect("/login?next=" + request.path)
         if role() != "admin":
-            return page("需要管理员", '<div class="card"><h2>需要管理员密码</h2><p>这个页面只有管理员能进。家人密码只能看视频、下载，不能上传、删除和改设置。</p><p><a class="btn" href="/login?next=/admin">用管理员密码登录</a> <a class="btn ghost" href="/">回首页</a></p></div>'), 403
+            return page("需要管理员", '<div class="card"><h2>需要管理员密码</h2><p>这个页面只有管理员能进。家里人用自己的名字和密码登录，只能看分给他们的视频，不能上传、删除和改设置。</p><p><a class="btn" href="/login?next=/admin">用管理员密码登录</a> <a class="btn ghost" href="/">回首页</a></p></div>'), 403
         return fn(*a, **k)
     return w
 
@@ -446,29 +446,26 @@ def setup():
     msg = ""
     if request.method == "POST":
         site = request.form.get("site_name", "视频分享").strip() or "视频分享"
-        fam = request.form.get("family_password", "").strip()
         adm = request.form.get("admin_password", "").strip()
         pu = normalize_uuid(request.form.get("path_uuid", ""))
-        if len(fam) < 4 or len(adm) < 4:
-            msg = "两个密码都至少 4 位。"
-        elif fam == adm:
-            msg = "家人密码和管理密码不能相同，不然家人也能删视频、改设置。"
+        if len(adm) < 4:
+            msg = "管理密码至少 4 位。"
         elif not pu:
             msg = "UUID 格式不对，点“随机生成”一个，或粘贴一个标准 UUID。"
         else:
-            cfg.update({"site_name": site, "family_hash": sha(fam), "admin_hash": sha(adm), "path_uuid": pu, "setup_done": True})
+            cfg.update({"site_name": site, "admin_hash": sha(adm), "path_uuid": pu, "setup_done": True})
             save_config(cfg)
             session["role"] = "admin"
             return redirect("/" + pu + "/")
     body = f"""
-    <div class="card narrow"><h1>第一次设置</h1><p class="muted">只设一次，设完家里人凭家人密码进来看视频，你凭管理密码上传、删除、迁移。装好后用管理密码进 管理 → 成员管理，给家里人每人建一个名字和密码；建好第一个成员后，家人密码就停用了。</p>
+    <div class="card narrow"><h1>第一次设置</h1><p class="muted">只设一次。设完你凭管理密码进 管理 → 成员管理，给家里人每人建一个名字和密码，他们用自己的名字和密码进来，看你分给他们的视频。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post"><label>网站名字<input name="site_name" value="视频分享"></label>
-    <label>家人密码 <span class="muted">家里人用这个进来看、下载</span><input type="password" name="family_password" placeholder="至少4位" required></label>
-    <label>管理密码 <span class="muted">只有你知道，能上传、删除、改设置、迁移</span><input type="password" name="admin_password" placeholder="至少4位，和家人密码不同" required></label>
+    <label>管理密码 <span class="muted">只有你知道，能上传、删除、改设置、迁移</span><input type="password" name="admin_password" placeholder="至少4位" required></label>
     <label>登录地址 UUID <span class="muted">登录地址是 IP:端口/UUID/，不知道 UUID 连登录页都看不到，只发给家里人</span><input name="path_uuid" placeholder="比如 550e8400-e29b-41d4-a716-446655440000" required></label>
-    <button type="button" class="btn ghost" onclick="document.querySelector('input[name=path_uuid]').value=crypto.randomUUID()">随机生成 UUID</button>
-    <button class="btn big">保存并进入</button></form></div>"""
+    <button type="button" class="btn ghost" onclick="newUUID()">随机生成 UUID</button>
+    <button class="btn big">保存并进入</button></form></div>""" + """
+    <script>function newUUID(){var i=document.querySelector('input[name=path_uuid]');if(window.crypto&&crypto.randomUUID){i.value=crypto.randomUUID();return;}i.value='xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){var r=Math.random()*16|0,v=c=='x'?r:(r&0x3|0x8);return v.toString(16);});}</script>"""
     return page("第一次设置", body)
 
 @app.route("/login", methods=["GET", "POST"])
@@ -499,11 +496,7 @@ def login():
                 session["tok"] = _tok(name, m.get("pass_hash", ""))
                 return redirect(nxt)
             msg = "名字或密码不对，再试一次。"
-        else:  # family, 旧的通用密码: 只在还没建成员时能用
-            if not member_mode and h == cfg.get("family_hash"):
-                session["role"] = "viewer"
-                session["tok"] = _tok("family", cfg.get("family_hash", ""))
-                return redirect(nxt)
+        else:
             msg = "密码不对，再试一次。"
     nxt = request.args.get("next", "/")
     if member_mode:
@@ -514,10 +507,7 @@ def login():
         <label>密码<input type="password" name="password" placeholder="管理员给你设的密码" autofocus required></label>
         <button class="btn big">进入</button></form>"""
     else:
-        fam_form = f"""<h2>家人登录</h2><p class="muted">还没加成员，先用家人密码进；管理员在 管理 → 成员管理 里加好第一个成员后，家人密码就停用了。</p>
-        <form method="post"><input type="hidden" name="kind" value="family"><input type="hidden" name="next" value="{nxt}">
-        <label>密码<input type="password" name="password" placeholder="家人密码" autofocus required></label>
-        <button class="btn big">进入</button></form>"""
+        fam_form = """<h2>家人登录</h2><p class="muted">还没加成员。管理员先用管理密码进 管理 → 成员管理 里加人，家里人再用自己的名字和密码进来。</p>"""
     body = f"""
     <div class="card narrow"><h1>{cfg.get('site_name','视频分享')}</h1><p class="muted">仅家人可见。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
@@ -765,8 +755,8 @@ def upload():
         _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}"> 仅 {n} 能看</label>' for n in _members)
         vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
-        vis_html = '<p class="muted small">还没加成员：现在传的视频只有管理员能看。去 管理 → 成员管理 里加人之后，在视频管理或成员可见里指定谁能看。</p>'
-    body = f"""<div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，不转码，传完家里人就能看。单个文件建议 2GB 以内。</p>
+        vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
+    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，不转码，传完家里人就能看。单个文件建议 2GB 以内。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data"><label>视频文件<input type="file" name="video" accept="video/*" required></label>
     <label>标题（不填就用文件名）<input name="title" placeholder="比如：2026 春节家庭聚会"></label>
@@ -782,7 +772,7 @@ def admin_home():
     vs = load_videos()
     total = sum(v.get("size", 0) for v in vs)
     d = disk_info()
-    body = f"""<h1>管理</h1><div class="stat"><span>视频 {len(vs)} 个</span><span>共 {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
+    body = f"""<a class="back" href="/">← 回首页</a><h1>管理</h1><div class="stat"><span>视频 {len(vs)} 个</span><span>共 {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
     <div class="menu">
     <a class="mitem" href="/upload"><b>上传视频</b><span>把新拍的视频传上来</span></a>
     <a class="mitem" href="/admin/videos"><b>视频管理</b><span>改名、删除视频、改谁能看</span></a>
@@ -898,6 +888,37 @@ def admin_members():
                 cfg["members"] = members
                 save_config(cfg)
                 return redirect("/admin/members")
+        elif act == "rename":
+            new = request.form.get("new_name", "").strip()
+            err = bad_member_name(new)
+            if err:
+                msg = err
+            elif new == name:
+                msg = "新名字和现在的一样。"
+            elif any(m.get("name") == new for m in members):
+                msg = "这个名字已经有了，换一个。"
+            else:
+                for m in members:
+                    if m.get("name") == name:
+                        m["name"] = new
+                cfg["members"] = members
+                # 改名跟着走: 视频可见名单、已看记录、推送订阅里的旧名字换成新名字
+                vs = load_videos()
+                for v in vs:
+                    vt = v.get("visible_to") or []
+                    if name in vt:
+                        v["visible_to"] = [new if x == name else x for x in vt]
+                save_videos(vs)
+                seen = cfg.get("seen", {})
+                if name in seen:
+                    seen[new] = list(dict.fromkeys(list(seen.get(new, [])) + list(seen.pop(name))))
+                subs = cfg.get("push_subs", {})
+                if name in subs:
+                    subs[new] = subs.pop(name)
+                cfg["seen"] = seen
+                cfg["push_subs"] = subs
+                save_config(cfg)
+                return redirect("/admin/members")
     vs = load_videos()
     rows = ""
     for m in members:
@@ -906,9 +927,11 @@ def admin_members():
         rows += f"""<div class="vrow"><div><b>{n}</b><br><span class="muted">能看 {cnt} 个视频</span></div>
         <div class="vrow-act"><form method="post" class="inline"><input type="hidden" name="action" value="chpass"><input type="hidden" name="name" value="{n}">
         <input type="password" name="password" placeholder="新密码，至少4位" style="width:130px" required><button class="btn small">改密码</button></form>
+        <form method="post" class="inline" onsubmit="return confirm('改名后 {n} 要用新名字重新登录，原来看的视频和提醒都跟着新名字走。确定改名吗？')"><input type="hidden" name="action" value="rename"><input type="hidden" name="name" value="{n}">
+        <input name="new_name" placeholder="新名字" maxlength="20" style="width:90px" required><button class="btn small">改名</button></form>
         <form method="post" class="inline" onsubmit="return confirm('确定删除 {n} 吗？他立刻进不来，正在看的页面 10 秒内自动退回登录页。')"><input type="hidden" name="action" value="del"><input type="hidden" name="name" value="{n}"><button class="btn small danger">删除</button></form></div></div>"""
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员管理</h1>
-    <p class="muted">家里人每人一个名字和密码，都由你在这里建，他们自己建不了。删掉一个人或改了他的密码，他正在看的页面 10 秒内自动退回登录页，再用原来的名字密码也进不来了。</p>
+    <p class="muted">家里人每人一个名字和密码，都由你在这里建，他们自己建不了。删掉一个人、改了他的密码或名字，他正在看的页面 10 秒内自动退回登录页，再用原来的名字密码也进不来了；改名后他原来能看的视频和提醒都跟着新名字走。</p>
     <p><a class="btn ghost" href="/admin/visibility">去成员可见，调整每人能看哪些视频 →</a></p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     {rows or '<div class="empty">还没加成员。在下面加第一个，加好后旧的家人密码就停用了，大家改用自己的名字密码登录。</div>'}
@@ -1018,7 +1041,7 @@ def admin_videos():
         <div class="vrow-act"><a class="btn small ghost" href="/play/{v['id']}">播放</a>
         <form method="post" class="inline" onsubmit="return confirm('确定删除这个视频吗？家里人就看不到了。')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{v['id']}"><button class="btn small danger">删除</button></form></div></div>"""
     _opts = "".join(f'<option value="{x}">' for x in load_tags())
-    body = f"<h1>视频管理</h1>{rows or '<p class=\"muted\">还没有视频。</p>'}<datalist id=\"taglist\">{_opts}</datalist><p><a class=\"btn\" href=\"/upload\">上传视频</a></p>"
+    body = f"<a class=\"back\" href=\"/admin\">← 回管理</a><h1>视频管理</h1>{rows or '<p class=\"muted\">还没有视频。</p>'}<datalist id=\"taglist\">{_opts}</datalist><p><a class=\"btn\" href=\"/upload\">上传视频</a></p>"
     return page("视频管理", body)
 
 @app.route("/admin/settings", methods=["GET", "POST"])
@@ -1034,24 +1057,15 @@ def admin_settings():
         except Exception:
             pass
         cfg["allow_download"] = request.form.get("allow_download") == "on"
-        fam = request.form.get("family_password", "").strip()
         adm = request.form.get("admin_password", "").strip()
-        if cfg.get("members_enabled"):
-            fam = ""  # 成员制下家人密码已停用, 这里不接受改它
         pu_raw = request.form.get("path_uuid", "").strip()
         pu = normalize_uuid(pu_raw) if pu_raw else cfg.get("path_uuid", "")
         old_pu = cfg.get("path_uuid", "")
-        if fam and len(fam) < 4:
-            msg = "家人密码至少 4 位，没改就留空。"
-        elif adm and len(adm) < 4:
+        if adm and len(adm) < 4:
             msg = "管理密码至少 4 位，没改就留空。"
         elif pu_raw and not pu:
-            msg = "UUID 格式不对，点“随机生成”一个，或粘贴一个标准 UUID。"
-        elif (fam and sha(fam) == cfg.get("admin_hash")) or (adm and sha(adm) == cfg.get("family_hash")):
-            msg = "两个密码不能相同。"
+            msg = "UUID 格式不对，请粘贴一个标准 UUID。"
         else:
-            if fam:
-                cfg["family_hash"] = sha(fam)
             if adm:
                 cfg["admin_hash"] = sha(adm)
             if pu:
@@ -1062,11 +1076,7 @@ def admin_settings():
                 return page("UUID 已改", f'<div class="card"><h1>UUID 已改</h1><p>旧地址立即失效，密码不变。</p><p>新登录地址：</p><p><code>{new_url}</code></p><p><a class="btn" href="/{pu}/">去新地址</a></p><p class="muted small">把新地址只发给家里人，别发到公开地方。</p></div>')
             msg = "已保存。改了端口要重启服务才生效，见下面说明。"
     login_url = (request.host_url.rstrip("/") + "/" + cfg.get("path_uuid", "") + "/") if cfg.get("path_uuid") else ""
-    if cfg.get("members_enabled"):
-        fam_field = '<p class="muted small">已改成成员制，家人密码停用了；成员的密码在 管理 → 成员管理 里改。</p>'
-    else:
-        fam_field = '<label>家人密码（不改留空）<input type="password" name="family_password" placeholder="留空 = 不改"></label>'
-    body = f"""<div class="card"><h1>系统设置</h1><p class="muted">这里改的都是随时能改的东西，改完立即生效（端口除外）。</p>
+    body = f"""<a class="back" href="/admin">← 回管理</a><div class="card"><h1>系统设置</h1><p class="muted">这里改的都是随时能改的东西，改完立即生效（端口除外）。</p>
     <p>当前登录地址：<code>{login_url}</code></p>
     <p class="muted small">不知道 UUID 连登录页都看不到，只把这个地址发给家里人。</p>
     {'<p class="ok">' + msg + '</p>' if msg else ''}
@@ -1076,8 +1086,6 @@ def admin_settings():
     <label>端口<input name="port" value="{cfg.get('port',PORT)}"><span class="muted small">改端口后要重启：systemctl restart video-share，并在 port-guard 里放行新端口</span></label>
     <label class="check"><input type="checkbox" name="allow_download" {'checked' if cfg.get('allow_download') else ''}> 允许家人保存到本地（不勾就只能在线看）</label>
     <label>登录地址 UUID <span class="muted small">改了旧地址立即失效，密码不变</span><input name="path_uuid" value="{cfg.get('path_uuid','')}"></label>
-    <button type="button" class="btn ghost" onclick="document.querySelector('input[name=path_uuid]').value=crypto.randomUUID()">随机生成新 UUID</button>
-    {fam_field}
     <label>管理密码（不改留空）<span class="muted small">改完后要重新登录</span><input type="password" name="admin_password" placeholder="留空 = 不改"></label>
     <button class="btn big">保存设置</button></form>
     <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里）或菜单里选 6，会停掉服务、删掉程序，并分别问视频文件和用户设置（密码、成员、网站名字、UUID）要不要保留，都默认保留。</p>
@@ -1092,7 +1100,7 @@ def migrate():
     vs = load_videos()
     total = sum(v.get("size", 0) for v in vs)
     d = disk_info()
-    body = f"""<div class="card"><h1>迁移备份</h1>
+    body = f"""<a class="back" href="/admin">← 回管理</a><div class="card"><h1>迁移备份</h1>
     <div class="stat"><span>视频 {len(vs)} 个 · {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
     <h2>备份</h2><p class="muted">含全部视频、成员、密码、设置。</p>
     <p><a class="btn" href="/admin/export">下载备份</a></p>
@@ -1145,7 +1153,7 @@ def admin_backup():
                 saved = f"备份好了: {path} ({fmt_size(os.path.getsize(path))})"
             except Exception as e:
                 msg = f"备份失败: {e}"
-    body = f"""<div class="card"><h1>备份数据</h1>
+    body = f"""<a class="back" href="/admin">← 回管理</a><div class="card"><h1>备份数据</h1>
     <div class="stat"><span>视频 {len(vs)} 个 · {fmt_size(total)}</span></div>
     <h2>下载到手机/电脑</h2>
     <p class="muted">含全部视频、成员、密码、设置。点下载后, 文件存到手机/电脑的下载文件夹; 下载时浏览器会问存到哪个文件夹, 也可以在浏览器设置里改默认下载目录。网页不能直接写手机/电脑的任意文件夹。</p>

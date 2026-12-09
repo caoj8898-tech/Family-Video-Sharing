@@ -2,14 +2,19 @@
 # 视频分享一键卸载 - 在 DD 上跑
 # 停服务、删程序, 卸载时会问视频资料保留还是删除
 set -e
-if [ "$(id -u)" != "0" ]; then echo "请用 root 跑: sudo bash uninstall.sh"; exit 1; fi
-read -p "确定卸载视频分享吗? 程序会被删掉 [y/N]: " c
-[ "$c" != "y" ] && [ "$c" != "Y" ] && echo "已取消" && exit 0
-echo "服务器上的东西怎么办? (都默认保留)"
-echo "  视频文件: 视频、封面"
-echo "  用户设置: 密码、成员、网站名字、UUID、标签、端口"
-read -p "视频文件: 1) 保留  2) 删除 [1/2, 默认 1]: " kv
-read -p "用户设置: 1) 保留  2) 删除 [1/2, 默认 1]: " ks
+# 菜单文字: 黄字加粗 (v1.12)
+Y=$'\033[1;33m'
+N=$'\033[0m'
+say() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
+
+if [ "$(id -u)" != "0" ]; then say "请用 root 跑: sudo bash uninstall.sh"; exit 1; fi
+read -p "${Y}确定卸载视频分享吗? 程序会被删掉 [y/N]: ${N}" c
+[ "$c" != "y" ] && [ "$c" != "Y" ] && say "已取消" && exit 0
+say "服务器上的东西怎么办? (都默认保留)"
+say "  视频文件: 视频、封面"
+say "  用户设置: 密码、成员、网站名字、UUID、标签、端口"
+read -p "${Y}视频文件: 1) 保留  2) 删除 [1/2, 默认 1]: ${N}" kv
+read -p "${Y}用户设置: 1) 保留  2) 删除 [1/2, 默认 1]: ${N}" ks
 systemctl stop video-share 2>/dev/null || true
 systemctl disable video-share 2>/dev/null || true
 rm -f /etc/systemd/system/video-share.service
@@ -21,10 +26,10 @@ rm -f /usr/local/bin/fv /usr/local/bin/sp
 if [ "$kv" = "2" ] && [ "$ks" = "2" ]; then
     rm -rf /opt/video-share/data
     rmdir /opt/video-share 2>/dev/null || true
-    echo "已卸载, 视频和设置都删掉了."
+    say "已卸载, 视频和设置都删掉了."
 else
-    echo "已卸载."
-    [ "$kv" != "2" ] && echo "视频保留在 /opt/video-share/data/videos"
-    [ "$ks" != "2" ] && echo "用户设置保留在 /opt/video-share/data/config.json"
+    say "已卸载."
+    [ "$kv" != "2" ] && say "视频保留在 /opt/video-share/data/videos"
+    [ "$ks" != "2" ] && say "用户设置保留在 /opt/video-share/data/config.json"
 fi
-echo "记得在 port-guard 里把 8090 端口的放行删掉."
+say "记得在 port-guard 里把 8090 端口的放行删掉."
