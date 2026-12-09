@@ -12,6 +12,11 @@ Y=$'\033[1;33m'
 N=$'\033[0m'
 say() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
 
+# 隧道 (v1.13): family-video 的 cloudflared 接入, 做成独立服务, 不碰已有的 cloudflared 服务
+TUNNEL_SERVICE="cloudflared-family-video"
+TUNNEL_ENV="$APP_DIR/data/tunnel.env"
+TUNNEL_UNIT="${VS_TUNNEL_UNIT:-/etc/systemd/system/$TUNNEL_SERVICE.service}"
+
 
 need_root() {
     if [ "$(id -u)" != "0" ]; then say "请用 root 跑: sudo fv"; return 1; fi
@@ -46,17 +51,19 @@ do_status() {
     say "端口: $port"
     say "视频: $n 个"
     say "磁盘剩余: ${free:-未知}"
-    if health_ok; then say "网页: 正常 (http://127.0.0.1:$port/$uuid/health 通)"; else say "网页: 没响应 (服务可能没起来, 或还没做第一次设置)"; fi
+    if health_ok; then say "网页: 正常"; else say "网页: 没响应 (服务可能没起来, 或还没做第一次设置)"; fi
 }
 
 do_login() {
-    local port uuid ip domain
+    local port uuid ip domain thost
     port="$(cfg_val port)"; [ -z "$port" ] && port=8090
     uuid="$(cfg_val path_uuid)"
     ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     domain="$(cfg_val domain)"
+    thost="$(tunnel_env_val TUNNEL_HOST)"
     if [ -z "$uuid" ]; then say "还没做第一次设置: 先打开 http://$ip:$port/ 设密码和 UUID"; return; fi
     say "登录地址 (只发给家里人):"
+    [ -n "$thost" ] && say "  https://$thost/$uuid/  (隧道, 推荐: 家人用这个, 能装 App、能收提醒)"
     say "  http://$ip:$port/$uuid/"
     [ -n "$domain" ] && say "  http://$domain:$port/$uuid/"
 }
@@ -125,17 +132,21 @@ do_uninstall() {
     [ "$c" != "y" ] && [ "$c" != "Y" ] && { say "已取消"; return; }
     say "服务器上的东西怎么办? (都默认保留)"
     say "  视频文件: 视频、封面"
-    say "  用户设置: 密码、成员、网站名字、UUID、标签、端口"
+    say "  用户设置: 密码、成员、网站名字、UUID、标签、端口、隧道 Token"
     read -p "${Y}视频文件: 1) 保留  2) 删除 [1/2, 默认 1]: ${N}" kv
     read -p "${Y}用户设置: 1) 保留  2) 删除 [1/2, 默认 1]: ${N}" ks
     systemctl stop "$SERVICE" 2>/dev/null || true
     systemctl disable "$SERVICE" 2>/dev/null || true
     rm -f "/etc/systemd/system/$SERVICE.service"
+    # 隧道服务也一起停掉删掉 (Token 在 data/tunnel.env 里, 按用户设置保留/删除走)
+    systemctl stop "$TUNNEL_SERVICE" 2>/dev/null || true
+    systemctl disable "$TUNNEL_SERVICE" 2>/dev/null || true
+    rm -f "$TUNNEL_UNIT"
     systemctl daemon-reload 2>/dev/null || true
     rm -rf "$APP_DIR/app.py" "$APP_DIR/static" "$APP_DIR/venv" "$APP_DIR/requirements.txt" "$APP_DIR/menu.sh" "$APP_DIR/install.sh" "$APP_DIR/uninstall.sh" "$APP_DIR/README.md" "$APP_DIR/VERSION"
     rm -f "$BINDIR/fv" "$BINDIR/sp"  # 旧命令一起清理
     [ "$kv" = "2" ] && { rm -rf "$APP_DIR/data/videos" "$APP_DIR/data/thumbs"; printf '[]' > "$APP_DIR/data/videos.json" 2>/dev/null || true; }
-    [ "$ks" = "2" ] && rm -f "$APP_DIR/data/config.json"
+    [ "$ks" = "2" ] && rm -f "$APP_DIR/data/config.json" "$APP_DIR/data/tunnel.env"
     if [ "$kv" = "2" ] && [ "$ks" = "2" ]; then
         rm -rf "$APP_DIR/data"
         rmdir "$APP_DIR" 2>/dev/null || true
@@ -148,6 +159,162 @@ do_uninstall() {
     say "记得在 port-guard 里把 8090 端口的放行删掉."
 }
 
+# ---------- 隧道管理 (v1.13) ----------
+tunnel_env_val() {
+    # 从 tunnel.env 里读一个键
+    [ -f "$TUNNEL_ENV" ] || return 1
+    grep "^$1=" "$TUNNEL_ENV" 2>/dev/null | cut -d= -f2-
+}
+
+tunnel_status() {
+    local host uuid code st
+    say "--- 隧道状态 ---"
+    if command -v cloudflared >/dev/null 2>&1; then
+        say "cloudflared: 已安装 ($(command -v cloudflared))"
+    else
+        say "cloudflared: 没装 (先装 cloudflared 才能用隧道)"
+        return
+    fi
+    st=$(systemctl is-active "$TUNNEL_SERVICE" 2>/dev/null || echo "未安装")
+    say "隧道服务 ($TUNNEL_SERVICE): $st"
+    if pgrep -f "cloudflared tunnel run" >/dev/null 2>&1; then
+        say "cloudflared 进程: 在跑"
+        [ "$st" != "active" ] && say "  注意: 有个手动前台跑的进程, 不是服务; 关掉那个终端它就没了, 建议选 5 做成服务"
+    else
+        say "cloudflared 进程: 没在跑"
+    fi
+    host="$(tunnel_env_val TUNNEL_HOST)"
+    uuid="$(cfg_val path_uuid)"
+    if [ -n "$host" ] && [ -n "$uuid" ]; then
+        code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 "https://$host/$uuid/" 2>/dev/null || echo "000")
+        if [ "$code" = "200" ] || [ "$code" = "302" ]; then
+            say "隧道地址: 通 (https://$host/$uuid/ 返回 $code)"
+        else
+            say "隧道地址: 不通 (https://$host/$uuid/ 返回 $code, 1033/530 就是隧道进程没连上)"
+        fi
+    elif [ -z "$host" ]; then
+        say "隧道地址: 还没设置 Token, 先选 5 填 Token"
+    fi
+    if health_ok; then say "本地程序: 正常"; else say "本地程序: 没响应 (先检查视频分享本身)"; fi
+}
+
+tunnel_start() {
+    need_root || return
+    if [ ! -f "$TUNNEL_UNIT" ]; then say "隧道服务还没装, 先选 5 填 Token 做成服务"; return; fi
+    systemctl start "$TUNNEL_SERVICE" 2>/dev/null
+    sleep 2
+    say "隧道服务: $(systemctl is-active "$TUNNEL_SERVICE" 2>/dev/null)"
+}
+
+tunnel_stop() {
+    need_root || return
+    systemctl stop "$TUNNEL_SERVICE" 2>/dev/null || true
+    # 顺手停掉手动前台跑的 cloudflared (如果有)
+    pkill -f "cloudflared tunnel run" 2>/dev/null || true
+    sleep 1
+    say "隧道已停 (服务 + 手动进程都停了)"
+}
+
+tunnel_restart() {
+    need_root || return
+    if [ ! -f "$TUNNEL_UNIT" ]; then say "隧道服务还没装, 先选 5 填 Token 做成服务"; return; fi
+    systemctl restart "$TUNNEL_SERVICE" 2>/dev/null
+    sleep 2
+    say "隧道服务: $(systemctl is-active "$TUNNEL_SERVICE" 2>/dev/null)"
+}
+
+tunnel_setup() {
+    need_root || return
+    local cf host token h
+    cf=$(command -v cloudflared 2>/dev/null)
+    if [ -z "$cf" ]; then
+        say "没找到 cloudflared, 先装它:"
+        say "  官方下载: https://github.com/cloudflare/cloudflared/releases"
+        say "  或: sudo apt install cloudflared (要先加 Cloudflare 的源)"
+        return
+    fi
+    say "cloudflared: $cf"
+    host="$(tunnel_env_val TUNNEL_HOST)"
+    [ -z "$host" ] && host="family-video.corg.cc.cd"
+    read -p "${Y}隧道域名 [默认 $host]: ${N}" h
+    [ -n "$h" ] && host="$h"
+    say "去 Cloudflare 后台 > Zero Trust > Networks > Tunnels > 你的隧道 > Configure, 复制 Token (只显示一次, 别发给别人)"
+    read -s -p "${Y}粘贴 Token (输入时不显示, 粘贴后回车): ${N}" token
+    echo ""
+    token="$(printf '%s' "$token" | tr -d '[:space:]')"
+    if [ -z "$token" ]; then say "Token 是空的, 没改"; return; fi
+    # Token 只存 600 文件, 只有 root 能看; 备份 data 时会一起带走, 重装不用重新填
+    mkdir -p "$(dirname "$TUNNEL_ENV")"
+    printf 'TUNNEL_TOKEN=%s\nTUNNEL_HOST=%s\n' "$token" "$host" > "$TUNNEL_ENV"
+    chmod 600 "$TUNNEL_ENV"
+    cat > "$TUNNEL_UNIT" <<EOF
+[Unit]
+Description=Cloudflare Tunnel family-video
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=$TUNNEL_ENV
+ExecStart=$cf tunnel run --token \${TUNNEL_TOKEN}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+    systemctl enable "$TUNNEL_SERVICE" 2>/dev/null || true
+    systemctl restart "$TUNNEL_SERVICE" 2>/dev/null
+    sleep 3
+    say "隧道服务: $(systemctl is-active "$TUNNEL_SERVICE" 2>/dev/null)"
+    tunnel_status
+}
+
+tunnel_logs() {
+    if [ ! -f "$TUNNEL_UNIT" ]; then say "隧道服务还没装"; return; fi
+    journalctl -u "$TUNNEL_SERVICE" -n 50 --no-pager 2>/dev/null || say "看不到日志 (journalctl 不可用)"
+}
+
+tunnel_remove() {
+    need_root || return
+    local c
+    read -p "${Y}确定删掉隧道服务吗? Token 还留在 $TUNNEL_ENV, 重装时不用重新填 [y/N]: ${N}" c
+    [ "$c" != "y" ] && [ "$c" != "Y" ] && { say "已取消"; return; }
+    systemctl stop "$TUNNEL_SERVICE" 2>/dev/null || true
+    systemctl disable "$TUNNEL_SERVICE" 2>/dev/null || true
+    rm -f "$TUNNEL_UNIT"
+    systemctl daemon-reload 2>/dev/null || true
+    say "隧道服务已删掉. Token 还在, 想再用就选 5 重新做成服务."
+}
+
+tunnel_menu() {
+    while true; do
+        echo ""
+        say "== 隧道管理 =="
+        say "1) 查看隧道状态"
+        say "2) 启动隧道"
+        say "3) 停止隧道"
+        say "4) 重启隧道"
+        say "5) 填 Token / 做成开机自启"
+        say "6) 查看隧道日志"
+        say "7) 删除隧道服务"
+        say "0) 返回主菜单"
+        read -p "${Y}选一个 [0-7]: ${N}" t
+        case "$t" in
+            1) tunnel_status ;;
+            2) tunnel_start ;;
+            3) tunnel_stop ;;
+            4) tunnel_restart ;;
+            5) tunnel_setup ;;
+            6) tunnel_logs ;;
+            7) tunnel_remove ;;
+            0) return ;;
+            *) say "没有这个选项" ;;
+        esac
+    done
+}
+
 while true; do
     echo ""
     say "== 视频分享 $(cur_ver) =="
@@ -156,16 +323,18 @@ while true; do
     say "3) 升级到最新版"
     say "4) 备份数据"
     say "5) 查看登录地址"
-    say "6) 一键卸载"
+    say "6) 隧道管理"
+    say "7) 一键卸载"
     say "0) 退出"
-    read -p "${Y}选一个 [0-6]: ${N}" n
+    read -p "${Y}选一个 [0-7]: ${N}" n
     case "$n" in
         1) do_status ;;
         2) need_root && { systemctl restart "$SERVICE"; sleep 2; do_status; } ;;
         3) do_upgrade ;;
         4) do_backup ;;
         5) do_login ;;
-        6) do_uninstall; exit 0 ;;
+        6) tunnel_menu ;;
+        7) do_uninstall; exit 0 ;;
         0) exit 0 ;;
         *) say "没有这个选项" ;;
     esac

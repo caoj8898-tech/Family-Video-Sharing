@@ -1,1 +1,5 @@
-{"sha256":"a257094cd79b835aef667dd05a10f3dea339d00acdf181d956afab57f6fce7f4","version":"v1.12","zip":"family-video-sharing-v1.12.zip"}
+{
+  "version": "v1.13",
+  "zip": "family-video-sharing-v1.13.zip",
+  "sha256": "7fa484b4ea3809fb01a1f2ab3f98c317ce3816c72dfcb72d0fee791ed21bfe11"
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.11 - 自拍视频家庭分享
+视频分享 v1.13 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -20,7 +20,18 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.11"
+# 网页上显示的版本号从 VERSION 文件读, 跟菜单/升级用的同一个文件, 不会再出现网页版和菜单版不一致
+def _app_version():
+    try:
+        with open(os.path.join(BASE, "VERSION"), encoding="utf-8") as f:
+            v = f.read().strip()
+            if v:
+                return v
+    except Exception:
+        pass
+    return "v1.13"
+
+VERSION = _app_version()
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
