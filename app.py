@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.10 - 自拍视频家庭分享
+视频分享 v1.11 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
+新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
 """
-import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re
+import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64
 from datetime import datetime
 from flask import Flask, request, session, redirect, url_for, send_file, send_from_directory, jsonify, render_template_string, abort
 
@@ -19,7 +20,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.10"
+VERSION = "v1.11"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -99,6 +100,10 @@ def load_config():
     c.setdefault("domain", "")
     c.setdefault("setup_done", False)
     c.setdefault("path_uuid", "")
+    c.setdefault("vapid_public", "")
+    c.setdefault("vapid_private", "")
+    c.setdefault("push_subs", {})
+    c.setdefault("seen", {})
     return c
 
 def save_config(c):
@@ -263,6 +268,88 @@ def vis_label(v):
     vt = v.get("visible_to") or []
     return "仅管理员可见" if not vt else "仅：" + "、".join(vt)
 
+# ---------- 新视频提醒 (Web Push + 角标) ----------
+# 流程: 成员在首页点"开启提醒" -> 浏览器要通知权限 -> 订阅存到 config.push_subs.
+# 管理员上传视频后, 后台线程给每个能看这视频的成员推一条, Service Worker 收到后
+# 把角标设成"还没看的视频数", 并弹一条通知. 角标和推送都要 HTTPS 才能用, 所以
+# 视频站要走 Cloudflare Tunnel (https 域名), 纯 http://IP:8090 上跑不起来.
+def ensure_vapid():
+    cfg = load_config()
+    if cfg.get("vapid_private") and cfg.get("vapid_public"):
+        return cfg
+    try:
+        from py_vapid import Vapid
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    except Exception:
+        return cfg
+    v = Vapid()
+    v.generate_keys()
+    pem = v.private_pem()
+    if isinstance(pem, bytes):
+        pem = pem.decode()
+    raw = v.public_key.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+    cfg["vapid_private"] = pem
+    cfg["vapid_public"] = base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+    save_config(cfg)
+    return cfg
+
+def mark_seen(member, vid):
+    if not member:
+        return
+    cfg = load_config()
+    seen = cfg.get("seen") or {}
+    lst = seen.get(member, [])
+    if vid not in lst:
+        lst.append(vid)
+        seen[member] = lst[-500:]
+        cfg["seen"] = seen
+        save_config(cfg)
+
+def unseen_count(member):
+    if not member:
+        return 0
+    cfg = load_config()
+    seen = set((cfg.get("seen") or {}).get(member, []))
+    return sum(1 for v in load_videos() if member in (v.get("visible_to") or []) and v["id"] not in seen)
+
+def _push_to_member(member, payload):
+    cfg = load_config()
+    subs = (cfg.get("push_subs") or {}).get(member, [])
+    if not subs or not cfg.get("vapid_private"):
+        return
+    try:
+        from pywebpush import webpush, WebPushException
+        from py_vapid import Vapid
+        _pem = cfg["vapid_private"]
+        vapid = Vapid.from_pem(_pem.encode() if isinstance(_pem, str) else _pem)
+    except Exception:
+        return
+    # 注意: claims 字典每次调用都要新建 —— pywebpush 会往里面写 aud (推送端点),
+    # 同一个 dict 复用会让第二个设备拿到第一个设备的 aud, 推送服务会拒收.
+    dead = []
+    for sub in subs:
+        try:
+            webpush(subscription_info=sub, data=json.dumps(payload, ensure_ascii=False),
+                    vapid_private_key=vapid,
+                    vapid_claims={"sub": "mailto:admin@" + (cfg.get("domain") or "localhost")})
+        except WebPushException as e:
+            if e.response is not None and e.response.status_code in (404, 410):
+                dead.append(sub)
+        except Exception:
+            pass
+    if dead:
+        cfg2 = load_config()
+        ps = cfg2.get("push_subs") or {}
+        ps[member] = [s for s in ps.get(member, []) if s not in dead]
+        cfg2["push_subs"] = ps
+        save_config(cfg2)
+
+def notify_new_video(vid, title, members):
+    for m in members:
+        payload = {"title": "新视频", "body": title, "count": unseen_count(m),
+                   "url": secret_prefix() + f"/play/{vid}"}
+        threading.Thread(target=_push_to_member, args=(m, payload), daemon=True).start()
+
 def ex_badge(v):
     # 仅对一个人可见, 且这个人已经被删了: 标上那人的名字 + 独享, 比如 爸爸独享.
     vt = v.get("visible_to") or []
@@ -292,12 +379,36 @@ function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Da
 applyThemeLabel();setInterval(autoTheme,600000);
 if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(()=>{});}</script>
 {% if is_login %}<script>setInterval(function(){fetch("{{ prefix }}/api/me").then(function(r){if(r.status===401){location.reload();}}).catch(function(){});},10000);</script>{% endif %}
+{% if is_member %}<script>
+function syncBadge(){if(!('setAppBadge' in navigator))return;fetch("{{ prefix }}/api/unseen").then(function(r){return r.json();}).then(function(d){var n=d.count||0;if(n>0){navigator.setAppBadge(n).catch(function(){});}else if('clearAppBadge' in navigator){navigator.clearAppBadge().catch(function(){});}}).catch(function(){});}
+syncBadge();
+</script>{% endif %}
 </body></html>"""
+
+# 成员首页的"新视频提醒"卡片: 只在成员首页显示. __PREFIX__ 由 home() 换成实际的 UUID 前缀.
+# 浏览器不支持 Push 就不显示卡片; 点开启会先要通知权限, 再订阅并把订阅发给服务器.
+PUSH_CARD_HTML = """<div class="card" id="pushCard" style="display:none"><b>新视频提醒</b>
+<p class="muted small">管理员上传新视频后，你手机主屏幕图标右上角会出现数字（几个新视频没看就是几）。点下面开启，浏览器会问要不要允许通知；要 HTTPS 地址打开才有效。</p>
+<p><button class="btn" id="pushOnBtn" type="button">开启提醒</button> <button class="btn ghost" id="pushOffBtn" type="button" style="display:none">关闭提醒</button></p>
+<p class="muted small" id="pushState"></p></div>
+<script>(function(){
+var card=document.getElementById('pushCard');
+if(!card) return;
+if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)) return;
+card.style.display='';
+var state=document.getElementById('pushState'),on=document.getElementById('pushOnBtn'),off=document.getElementById('pushOffBtn');
+function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a;}
+function refresh(){navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';state.textContent='提醒已开启：上传新视频后图标上会出现数字。';}else{on.style.display='';off.style.display='none';state.textContent=(Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'';}}).catch(function(){});}
+on.onclick=function(){Notification.requestPermission().then(function(p){if(p!=='granted'){state.textContent='没允许通知，开不了提醒。';return;}return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){if(!d.publicKey){state.textContent='服务器还没生成推送密钥，稍后再试。';return;}return navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});}).then(function(){state.textContent='提醒已开启。';refresh();});});}).catch(function(e){state.textContent='开启失败：'+e;});};
+off.onclick=function(){navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){refresh();if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});}).catch(function(){});};
+refresh();
+})();</script>"""
 
 def page(title, body, **kw):
     cfg = load_config()
     return render_template_string(BASE_HTML, title=title, site_name=cfg.get("site_name", "视频分享"), version=VERSION,
                                   body=body, is_admin=(role() == "admin"), is_login=bool(role()),
+                                  is_member=(role() == "member"),
                                   prefix=secret_prefix(), **kw)
 
 def login_required(fn):
@@ -433,6 +544,53 @@ def api_me():
         return jsonify({"ok": False, "error": "login"}), 401
     return jsonify({"ok": True, "role": role(), "user": session.get("user", "")})
 
+# ---------- 新视频提醒: 推送订阅 + 未看数 ----------
+@app.route("/push/key")
+@login_required
+def push_key():
+    cfg = ensure_vapid()
+    return jsonify({"publicKey": cfg.get("vapid_public", "")})
+
+@app.route("/push/subscribe", methods=["POST"])
+@login_required
+def push_subscribe():
+    if role() != "member":
+        return jsonify({"ok": False, "error": "只有成员能开提醒"}), 403
+    try:
+        sub = request.get_json(force=True).get("subscription")
+    except Exception:
+        return jsonify({"ok": False}), 400
+    if not isinstance(sub, dict) or not sub.get("endpoint"):
+        return jsonify({"ok": False}), 400
+    _me = session.get("user", "")
+    cfg = load_config()
+    ps = cfg.get("push_subs") or {}
+    lst = [s for s in ps.get(_me, []) if s.get("endpoint") != sub.get("endpoint")]
+    lst.append(sub)
+    ps[_me] = lst[-5:]
+    cfg["push_subs"] = ps
+    save_config(cfg)
+    return jsonify({"ok": True})
+
+@app.route("/push/unsubscribe", methods=["POST"])
+@login_required
+def push_unsubscribe():
+    if role() != "member":
+        return jsonify({"ok": False}), 403
+    cfg = load_config()
+    ps = cfg.get("push_subs") or {}
+    ps.pop(session.get("user", ""), None)
+    cfg["push_subs"] = ps
+    save_config(cfg)
+    return jsonify({"ok": True})
+
+@app.route("/api/unseen")
+@login_required
+def api_unseen():
+    if role() != "member":
+        return jsonify({"count": 0})
+    return jsonify({"count": unseen_count(session.get("user", ""))})
+
 # ---------- home / play ----------
 @app.route("/")
 @login_required
@@ -446,6 +604,7 @@ def home():
     if tag:
         videos = [v for v in videos if v.get("tag", "") == tag]
     search = f"""<form class="search" method="get"><input name="q" value="{q}" placeholder="搜视频名字…"><button class="btn">搜索</button></form>"""
+    _push_card = PUSH_CARD_HTML.replace("__PREFIX__", secret_prefix()) if role() == "member" else ""
     def grid_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
         return f"""<a class="vcard" href="/play/{v['id']}"><img src="{thumb}" alt="">
@@ -468,7 +627,7 @@ def home():
     order += [c for c in _tags if c != GENERAL_TAG and counts.get(c)]
     order += [c for c in sorted(counts) if c not in order]
     if not all_videos:
-        body = search + ('<div class="empty">还没有视频。管理员点右上角“上传视频”，把手机里拍的视频传上来，家里人就能看了。</div>' if role() == "admin" else '<div class="empty">还没有视频，等管理员上传。</div>')
+        body = _push_card + search + ('<div class="empty">还没有视频。管理员点右上角“上传视频”，把手机里拍的视频传上来，家里人就能看了。</div>' if role() == "admin" else '<div class="empty">还没有视频，等管理员上传。</div>')
         return page("首页", body)
     secs = ""
     for c in order:
@@ -477,7 +636,7 @@ def home():
             continue
         row = "".join(row_card(v) for v in vs)
         secs += f"""<div class="sec"><div class="sec-h"><h2>{c}</h2><a href="/?tag={c}">更多 ›</a></div><div class="srow">{row}</div></div>"""
-    body = search + secs
+    body = _push_card + search + secs
     return page("首页", body)
 
 @app.route("/thumb/<vid>")
@@ -502,6 +661,8 @@ def play(vid):
     v = find_video(vid)
     if not v or not can_view(v):
         abort(404)
+    if role() == "member":
+        mark_seen(session.get("user", ""), vid)
     cfg = load_config()
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
     body = f"""<a class="back" href="/">← 回列表</a>
@@ -594,6 +755,9 @@ def upload():
                 vs = load_videos()
                 vs.append(v)
                 save_videos(vs)
+                _vt = v.get("visible_to") or []
+                if _vt:
+                    notify_new_video(vid, _title, _vt)
                 return redirect(f"/play/{vid}")
     tag_opts = "".join(f'<option value="{x}">' for x in load_tags())
     _members = member_names()
@@ -1000,7 +1164,7 @@ def admin_backup():
 @admin_required
 def export_config():
     cfg = load_config()
-    safe = {k: v for k, v in cfg.items() if "hash" not in k and k not in ("path_uuid", "members", "secret")}
+    safe = {k: v for k, v in cfg.items() if "hash" not in k and k not in ("path_uuid", "members", "secret", "vapid_private", "push_subs", "seen")}
     safe["note"] = "只导设置，不含密码和视频；整包迁移请用整包备份。"
     return send_file(io.BytesIO(json.dumps(safe, ensure_ascii=False, indent=2).encode("utf-8")),
                      as_attachment=True, download_name="video-share-config.json", mimetype="application/json")
