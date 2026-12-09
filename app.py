@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.4 - 自拍视频家庭分享
-DD 部署, 端口 8090, PWA, 双密码, 迁移菜单
+视频分享 v1.5 - 自拍视频家庭分享
+DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
 import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.4"
+VERSION = "v1.5"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -92,6 +92,8 @@ def load_config():
     c.setdefault("site_name", "视频分享")
     c.setdefault("family_hash", "")
     c.setdefault("admin_hash", "")
+    c.setdefault("members", [])
+    c.setdefault("members_enabled", False)
     c.setdefault("allow_download", True)
     c.setdefault("port", PORT)
     c.setdefault("domain", "")
@@ -115,7 +117,7 @@ def load_videos():
         try:
             with open(VIDEOS_JSON, "r", encoding="utf-8") as f:
                 vs = json.load(f)
-            return [ensure_tag(v) for v in vs]
+            return [ensure_visible_to(ensure_tag(v)) for v in vs]
         except Exception:
             return []
     return []
@@ -204,6 +206,64 @@ def require_login():
         return "login"
     return ""
 
+def _tok(kind, key):
+    return sha(kind + ":" + key)
+
+def valid_session():
+    # 每次请求都拿磁盘上的最新配置验一次: 管理员删人、改密码后, 旧登录立刻失效.
+    cfg = load_config()
+    r = session.get("role", "")
+    if r == "admin":
+        return session.get("tok") == _tok("admin", cfg.get("admin_hash", ""))
+    if r == "member":
+        name = session.get("user", "")
+        for m in cfg.get("members", []):
+            if m.get("name") == name:
+                return session.get("tok") == _tok(name, m.get("pass_hash", ""))
+        return False
+    if r == "viewer":
+        # 旧的家人密码: 只要建过成员就永久停用, 防止踢完人之后通用密码又活过来.
+        if cfg.get("members_enabled"):
+            return False
+        return session.get("tok") == _tok("family", cfg.get("family_hash", ""))
+    return False
+
+@app.before_request
+def _check_session():
+    if not session.get("role"):
+        return None
+    p = request.path
+    if p in ("/login", "/logout", "/setup", "/health", "/manifest.json", "/sw.js") or p.startswith("/static/"):
+        return None
+    if not valid_session():
+        session.clear()
+        if p.startswith("/api/"):
+            return jsonify({"ok": False, "error": "login"}), 401
+        return redirect("/login?next=" + p)
+    return None
+
+def can_view(v):
+    # 管理员和旧家人密码(过渡期)能看全部; 成员只能看公开的和指定给自己的.
+    r = role()
+    if r in ("admin", "viewer"):
+        return True
+    if r == "member":
+        vt = v.get("visible_to") or []
+        return (not vt) or (session.get("user") in vt)
+    return False
+
+def ensure_visible_to(v):
+    if not isinstance(v.get("visible_to"), list):
+        v["visible_to"] = []
+    return v
+
+def member_names():
+    return [m.get("name", "") for m in load_config().get("members", []) if m.get("name")]
+
+def vis_label(v):
+    vt = v.get("visible_to") or []
+    return "全部可见" if not vt else "仅：" + "、".join(vt)
+
 # ---------- templates ----------
 BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -215,7 +275,7 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=6&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
 <link rel="stylesheet" href="/static/style.css"></head>
 <body><header class="top"><a class="brand" href="/">▶ {{ site_name }}</a>
-<nav>{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% elif is_login %}<a href="/admin">管理</a>{% endif %}
+<nav>{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}
 {% if is_login %}<a href="/logout">退出</a>{% endif %}<button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button></nav></header>
 <main class="wrap">{{ body|safe }}</main>
 <footer>{{ site_name }} {{ version }} · 仅家人可见 · 视频存在个人服务器上</footer>
@@ -225,12 +285,14 @@ function toggleTheme(){var t=document.documentElement.getAttribute('data-theme')
 function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Date().getHours();document.documentElement.setAttribute('data-theme',(h>=6&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
 applyThemeLabel();setInterval(autoTheme,600000);
 if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(()=>{});}</script>
+{% if is_login %}<script>setInterval(function(){fetch("{{ prefix }}/api/me").then(function(r){if(r.status===401){location.reload();}}).catch(function(){});},10000);</script>{% endif %}
 </body></html>"""
 
 def page(title, body, **kw):
     cfg = load_config()
     return render_template_string(BASE_HTML, title=title, site_name=cfg.get("site_name", "视频分享"), version=VERSION,
-                                  body=body, is_admin=(role() == "admin"), is_login=bool(role()), **kw)
+                                  body=body, is_admin=(role() == "admin"), is_login=bool(role()),
+                                  prefix=secret_prefix(), **kw)
 
 def login_required(fn):
     from functools import wraps
@@ -282,7 +344,7 @@ def setup():
             session["role"] = "admin"
             return redirect("/" + pu + "/")
     body = f"""
-    <div class="card narrow"><h1>第一次设置</h1><p class="muted">只设一次，设完家里人凭家人密码进来看视频，你凭管理密码上传、删除、迁移。</p>
+    <div class="card narrow"><h1>第一次设置</h1><p class="muted">只设一次，设完家里人凭家人密码进来看视频，你凭管理密码上传、删除、迁移。装好后用管理密码进 管理 → 成员管理，给家里人每人建一个名字和密码；建好第一个成员后，家人密码就停用了。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post"><label>网站名字<input name="site_name" value="视频分享"></label>
     <label>家人密码 <span class="muted">家里人用这个进来看、下载</span><input type="password" name="family_password" placeholder="至少4位" required></label>
@@ -298,24 +360,55 @@ def login():
         return redirect("/setup")
     cfg = load_config()
     msg = ""
+    members = cfg.get("members", [])
+    member_mode = bool(cfg.get("members_enabled") or members)
     if request.method == "POST":
+        kind = request.form.get("kind", "")
         pw = request.form.get("password", "")
         h = sha(pw)
         nxt = request.form.get("next") or request.args.get("next") or "/"
-        if h == cfg.get("admin_hash"):
-            session["role"] = "admin"
-            return redirect(nxt)
-        if h == cfg.get("family_hash"):
-            session["role"] = "viewer"
-            return redirect(nxt)
-        msg = "密码不对，再试一次。"
+        if kind == "admin":
+            if h == cfg.get("admin_hash"):
+                session["role"] = "admin"
+                session["tok"] = _tok("admin", cfg.get("admin_hash", ""))
+                return redirect(nxt)
+            msg = "管理密码不对，再试一次。"
+        elif kind == "member":
+            name = request.form.get("member", "")
+            m = next((x for x in members if x.get("name") == name), None)
+            if m and h == m.get("pass_hash"):
+                session["role"] = "member"
+                session["user"] = name
+                session["tok"] = _tok(name, m.get("pass_hash", ""))
+                return redirect(nxt)
+            msg = "名字或密码不对，再试一次。"
+        else:  # family, 旧的通用密码: 只在还没建成员时能用
+            if not member_mode and h == cfg.get("family_hash"):
+                session["role"] = "viewer"
+                session["tok"] = _tok("family", cfg.get("family_hash", ""))
+                return redirect(nxt)
+            msg = "密码不对，再试一次。"
     nxt = request.args.get("next", "/")
+    if member_mode:
+        opts = "".join(f'<option value="{m["name"]}">{m["name"]}</option>' for m in members)
+        fam_form = f"""<h2>家人登录</h2>
+        <form method="post"><input type="hidden" name="kind" value="member"><input type="hidden" name="next" value="{nxt}">
+        <label>你的名字<select name="member">{opts}</select></label>
+        <label>密码<input type="password" name="password" placeholder="管理员给你设的密码" autofocus required></label>
+        <button class="btn big">进入</button></form>"""
+    else:
+        fam_form = f"""<h2>家人登录</h2><p class="muted">还没加成员，先用家人密码进；管理员在 管理 → 成员管理 里加好第一个成员后，家人密码就停用了。</p>
+        <form method="post"><input type="hidden" name="kind" value="family"><input type="hidden" name="next" value="{nxt}">
+        <label>密码<input type="password" name="password" placeholder="家人密码" autofocus required></label>
+        <button class="btn big">进入</button></form>"""
     body = f"""
-    <div class="card narrow"><h1>{cfg.get('site_name','视频分享')}</h1><p class="muted">仅家人可见，请输入家人密码进入。</p>
+    <div class="card narrow"><h1>{cfg.get('site_name','视频分享')}</h1><p class="muted">仅家人可见。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
-    <form method="post"><input type="hidden" name="next" value="{nxt}">
-    <label>密码<input type="password" name="password" placeholder="家人密码" autofocus required></label>
-    <button class="btn big">进入</button></form>
+    {fam_form}
+    <hr><h2>管理员登录</h2>
+    <form method="post"><input type="hidden" name="kind" value="admin"><input type="hidden" name="next" value="{nxt}">
+    <label>管理密码<input type="password" name="password" placeholder="管理密码" required></label>
+    <button class="btn ghost big">管理员进入</button></form>
     <p class="muted small">手机上点浏览器菜单 → 添加到主屏幕，以后桌面点图标直接进，像 App 一样。</p></div>"""
     return page("登录", body)
 
@@ -324,13 +417,23 @@ def logout():
     session.clear()
     return redirect("/login")
 
+@app.route("/api/me")
+def api_me():
+    # 给页面里 10 秒一次的心跳用: 登录失效(被管理员删人、改密码)就返回 401, 页面自动退回登录页.
+    if need_setup():
+        return jsonify({"ok": False, "error": "setup"}), 401
+    if not role() or not valid_session():
+        session.clear()
+        return jsonify({"ok": False, "error": "login"}), 401
+    return jsonify({"ok": True, "role": role(), "user": session.get("user", "")})
+
 # ---------- home / play ----------
 @app.route("/")
 @login_required
 def home():
     q = request.args.get("q", "").strip()
     tag = request.args.get("tag", "").strip()
-    all_videos = load_videos()
+    all_videos = [v for v in load_videos() if can_view(v)]
     videos = sorted(all_videos, key=lambda x: x.get("created", ""), reverse=True)
     if q:
         videos = [v for v in videos if q.lower() in v.get("title", "").lower()]
@@ -376,6 +479,8 @@ def home():
 def thumb(vid):
     for v in load_videos():
         if v["id"] == vid and v.get("thumb"):
+            if not can_view(v):
+                abort(404)
             return send_from_directory(THUMBS_DIR, v["thumb"])
     return send_from_directory(os.path.join(BASE, "static"), "icon-192.png")
 
@@ -389,12 +494,12 @@ def find_video(vid):
 @login_required
 def play(vid):
     v = find_video(vid)
-    if not v:
+    if not v or not can_view(v):
         abort(404)
     cfg = load_config()
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
     body = f"""<a class="back" href="/">← 回列表</a>
-    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span><h1>{v['title']}</h1><p class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
+    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span><h1>{v['title']}</h1><p class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     <video controls playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
     <div class="row">{dl}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
@@ -405,7 +510,7 @@ def play(vid):
 @login_required
 def stream(vid):
     v = find_video(vid)
-    if not v:
+    if not v or not can_view(v):
         abort(404)
     path = os.path.join(VIDEOS_DIR, v["filename"])
     if not os.path.exists(path):
@@ -441,7 +546,7 @@ def download(vid):
     if not cfg.get("allow_download"):
         abort(403)
     v = find_video(vid)
-    if not v:
+    if not v or not can_view(v):
         abort(404)
     path = os.path.join(VIDEOS_DIR, v["filename"])
     return send_file(path, as_attachment=True, download_name=v["filename"])
@@ -478,17 +583,25 @@ def upload():
                         save_config(_cfg)
                 v = {"id": vid, "title": _title, "tag": _tag, "filename": fname,
                      "size": os.path.getsize(path), "duration": probe(path),
-                     "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else ""}
+                     "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
+                     "visible_to": [x for x in request.form.getlist("vis") if x in member_names()]}
                 vs = load_videos()
                 vs.append(v)
                 save_videos(vs)
                 return redirect(f"/play/{vid}")
     tag_opts = "".join(f'<option value="{x}">' for x in load_tags())
+    _members = member_names()
+    if _members:
+        _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}"> 仅 {n} 能看</label>' for n in _members)
+        vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">都不勾 = 全部可见；勾了谁，就只有被勾的人能看（管理员都能看）。</p>{_boxes}</fieldset>'
+    else:
+        vis_html = '<p class="muted small">还没加成员：现在传的视频全部可见。去 管理 → 成员管理 里加人之后，上传时就能指定谁能看。</p>'
     body = f"""<div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，不转码，传完家里人就能看。单个文件建议 2GB 以内。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data"><label>视频文件<input type="file" name="video" accept="video/*" required></label>
     <label>标题（不填就用文件名）<input name="title" placeholder="比如：2026 春节家庭聚会"></label>
     <label>分类标签 <span class="muted small">输入已有的标签名，或写个新名字就新建一个；不填就归到大类</span><input name="tag" list="taglist" placeholder="不填就归到大类"><datalist id="taglist">{tag_opts}</datalist></label>
+    {vis_html}
     <button class="btn big">开始上传</button></form>
     <p class="muted small">上传时别关页面，大文件要等一会儿；传完自动跳到播放页。</p></div>"""
     return page("上传视频", body)
@@ -502,9 +615,11 @@ def admin_home():
     body = f"""<h1>管理</h1><div class="stat"><span>视频 {len(vs)} 个</span><span>共 {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
     <div class="menu">
     <a class="mitem" href="/upload"><b>上传视频</b><span>把新拍的视频传上来</span></a>
-    <a class="mitem" href="/admin/videos"><b>视频管理</b><span>改名、删除视频</span></a>
+    <a class="mitem" href="/admin/videos"><b>视频管理</b><span>改名、删除视频、改谁能看</span></a>
     <a class="mitem" href="/admin/tags"><b>标签管理</b><span>自己建标签，没填标签的视频都归到大类</span></a>
-    <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改密码、改域名端口、开关下载</span></a>
+    <a class="mitem" href="/admin/members"><b>成员管理</b><span>给家里人建名字和密码；删人、改密码后那人立刻进不来</span></a>
+    <a class="mitem" href="/admin/visibility"><b>成员可见</b><span>看每个人能看哪些视频，随时调整</span></a>
+    <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改管理密码、改域名端口、开关下载</span></a>
     <a class="mitem" href="/admin/migrate"><b>迁移备份</b><span>导出整包、导入恢复、换服务器</span></a>
     </div>"""
     return page("管理", body)
@@ -562,6 +677,126 @@ def admin_tags():
     <button class="btn big">建立标签</button></form></div>"""
     return page("标签管理", body)
 
+BAD_NAME_CHARS = set("\"'<>|")
+
+def bad_member_name(name):
+    if not name or len(name) > 20:
+        return "名字 1-20 个字。"
+    if any(c in BAD_NAME_CHARS or ord(c) < 32 for c in name):
+        return "名字里不能有 \" ' < > | 这些符号。"
+    return ""
+
+@app.route("/admin/members", methods=["GET", "POST"])
+@admin_required
+def admin_members():
+    cfg = load_config()
+    members = cfg.get("members", [])
+    msg = ""
+    if request.method == "POST":
+        act = request.form.get("action")
+        name = request.form.get("name", "").strip()
+        if act == "add":
+            pw = request.form.get("password", "")
+            err = bad_member_name(name)
+            if err:
+                msg = err
+            elif any(m.get("name") == name for m in members):
+                msg = "这个名字已经有了，换一个。"
+            elif len(pw) < 4:
+                msg = "密码至少 4 位。"
+            else:
+                members.append({"name": name, "pass_hash": sha(pw)})
+                cfg["members"] = members
+                cfg["members_enabled"] = True
+                save_config(cfg)
+                return redirect("/admin/members")
+        elif act == "del":
+            # 删人: 他名下的可见范围不用动, 名字对不上任何人, 视频不会因此变公开.
+            members = [m for m in members if m.get("name") != name]
+            cfg["members"] = members
+            save_config(cfg)
+            return redirect("/admin/members")
+        elif act == "chpass":
+            pw = request.form.get("password", "")
+            if len(pw) < 4:
+                msg = "新密码至少 4 位。"
+            else:
+                for m in members:
+                    if m.get("name") == name:
+                        m["pass_hash"] = sha(pw)
+                cfg["members"] = members
+                save_config(cfg)
+                return redirect("/admin/members")
+    vs = load_videos()
+    pub = sum(1 for v in vs if not (v.get("visible_to") or []))
+    rows = ""
+    for m in members:
+        n = m["name"]
+        cnt = sum(1 for v in vs if (not (v.get("visible_to") or [])) or (n in (v.get("visible_to") or [])))
+        rows += f"""<div class="vrow"><div><b>{n}</b><br><span class="muted">能看 {cnt} 个视频（全部可见 {pub} 个 + 指定给他 {cnt - pub} 个）</span></div>
+        <div class="vrow-act"><form method="post" class="inline"><input type="hidden" name="action" value="chpass"><input type="hidden" name="name" value="{n}">
+        <input type="password" name="password" placeholder="新密码，至少4位" style="width:130px" required><button class="btn small">改密码</button></form>
+        <form method="post" class="inline" onsubmit="return confirm('确定删除 {n} 吗？他立刻进不来，正在看的页面 10 秒内自动退回登录页。')"><input type="hidden" name="action" value="del"><input type="hidden" name="name" value="{n}"><button class="btn small danger">删除</button></form></div></div>"""
+    body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员管理</h1>
+    <p class="muted">家里人每人一个名字和密码，都由你在这里建，他们自己建不了。删掉一个人或改了他的密码，他正在看的页面 10 秒内自动退回登录页，再用原来的名字密码也进不来了。</p>
+    <p><a class="btn ghost" href="/admin/visibility">去成员可见，调整每人能看哪些视频 →</a></p>
+    {'<p class="err">' + msg + '</p>' if msg else ''}
+    {rows or '<div class="empty">还没加成员。在下面加第一个，加好后旧的家人密码就停用了，大家改用自己的名字密码登录。</div>'}
+    <div class="card"><form method="post"><input type="hidden" name="action" value="add">
+    <label>名字<input name="name" placeholder="比如：爸爸" maxlength="20" required></label>
+    <label>密码<input type="password" name="password" placeholder="至少4位" required></label>
+    <button class="btn big">添加成员</button></form></div>"""
+    return page("成员管理", body)
+
+@app.route("/admin/visibility", methods=["GET", "POST"])
+@admin_required
+def admin_visibility():
+    cfg = load_config()
+    members = cfg.get("members", [])
+    names = [m.get("name", "") for m in members]
+    vs = load_videos()
+    if request.method == "POST":
+        name = request.form.get("member", "")
+        want = set(request.form.getlist("vid"))
+        if name in names:
+            for v in vs:
+                vt = v.get("visible_to") or []
+                if not vt:
+                    continue  # 全部可见的视频这里不动, 要限制先去视频管理改成仅指定成员
+                if v["id"] in want:
+                    if name not in vt:
+                        vt.append(name)
+                elif name in vt:
+                    vt.remove(name)
+                v["visible_to"] = vt
+            save_videos(vs)
+        return redirect("/admin/visibility?user=" + name)
+    cur = request.args.get("user", "")
+    if cur not in names:
+        cur = names[0] if names else ""
+    if not names:
+        return page("成员可见", """<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
+        <div class="empty">还没加成员。先去 <a href="/admin/members">成员管理</a> 加人，加好再回来调每人能看哪些视频。</div>""")
+    tabs = " · ".join(f'<a href="/admin/visibility?user={n}"><b>{n}</b></a>' if n == cur else f'<a href="/admin/visibility?user={n}">{n}</a>' for n in names)
+    pub = sum(1 for v in vs if not (v.get("visible_to") or []))
+    mine = sum(1 for v in vs if (not (v.get("visible_to") or [])) or (cur in (v.get("visible_to") or [])))
+    rows = ""
+    for v in vs:
+        vt = v.get("visible_to") or []
+        if not vt:
+            rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">全部可见</span></div><div class="vrow-act"><label class="check"><input type="checkbox" checked disabled> 能看</label></div></div>"""
+        else:
+            chk = "checked" if cur in vt else ""
+            rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">仅：{"、".join(vt)}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
+    body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
+    <p class="muted">看每个人能看哪些视频，随时勾选调整，保存立即生效。全部可见的视频人人都能看，这里改不了；想限制某个人看，先去 视频管理 把那个视频改成仅指定成员可见，再回来勾。</p>
+    <p>{tabs}</p>
+    <p class="muted">{cur} 现在能看 {mine} 个视频（全部可见 {pub} 个 + 指定给他 {mine - pub} 个）。</p>
+    <form method="post"><input type="hidden" name="member" value="{cur}">
+    {rows or '<div class="empty">还没有视频。</div>'}
+    <p><button class="btn big">保存 {cur} 的可见范围</button></p></form>"""
+    return page("成员可见", body)
+
 @app.route("/admin/videos", methods=["GET", "POST"])
 @admin_required
 def admin_videos():
@@ -597,12 +832,23 @@ def admin_videos():
                                 _cfg["tags"] = _tags
                                 save_config(_cfg)
             save_videos(vs)
+        elif act == "visibility":
+            want = [x for x in request.form.getlist("vis") if x in member_names()]
+            for v in vs:
+                if v["id"] == vid:
+                    v["visible_to"] = want
+            save_videos(vs)
         return redirect("/admin/videos")
+    _names = member_names()
     rows = ""
     for v in load_videos():
-        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))}</span>
+        _vt = v.get("visible_to") or []
+        _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}" {"checked" if n in _vt else ""}> {n}</label>' for n in _names) or '<span class="muted small">还没加成员</span>'
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · 能看：{vis_label(v)}</span>
         <form method="post" class="inline"><input type="hidden" name="action" value="rename"><input type="hidden" name="id" value="{v['id']}">
-        <input name="title" value="{v['title']}"><input name="tag" list="taglist" value="{v.get('tag', GENERAL_TAG)}" style="width:110px"><button class="btn small">改名/改标签</button></form></div>
+        <input name="title" value="{v['title']}"><input name="tag" list="taglist" value="{v.get('tag', GENERAL_TAG)}" style="width:110px"><button class="btn small">改名/改标签</button></form>
+        <form method="post" class="inline"><input type="hidden" name="action" value="visibility"><input type="hidden" name="id" value="{v['id']}">
+        <span class="muted small">谁能看（都不勾 = 全部可见）：</span>{_boxes}<button class="btn small">保存可见范围</button></form></div>
         <div class="vrow-act"><a class="btn small ghost" href="/play/{v['id']}">播放</a>
         <form method="post" class="inline" onsubmit="return confirm('确定删除这个视频吗？家里人就看不到了。')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{v['id']}"><button class="btn small danger">删除</button></form></div></div>"""
     _opts = "".join(f'<option value="{x}">' for x in load_tags())
@@ -624,6 +870,8 @@ def admin_settings():
         cfg["allow_download"] = request.form.get("allow_download") == "on"
         fam = request.form.get("family_password", "").strip()
         adm = request.form.get("admin_password", "").strip()
+        if cfg.get("members_enabled"):
+            fam = ""  # 成员制下家人密码已停用, 这里不接受改它
         pu_raw = request.form.get("path_uuid", "").strip()
         pu = normalize_uuid(pu_raw) if pu_raw else cfg.get("path_uuid", "")
         old_pu = cfg.get("path_uuid", "")
@@ -648,6 +896,10 @@ def admin_settings():
                 return page("UUID 已改", f'<div class="card"><h1>UUID 已改</h1><p>旧地址立即失效，密码不变。</p><p>新登录地址：</p><p><code>{new_url}</code></p><p><a class="btn" href="/{pu}/">去新地址</a></p><p class="muted small">把新地址只发给家里人，别发到公开地方。</p></div>')
             msg = "已保存。改了端口要重启服务才生效，见下面说明。"
     login_url = (request.host_url.rstrip("/") + "/" + cfg.get("path_uuid", "") + "/") if cfg.get("path_uuid") else ""
+    if cfg.get("members_enabled"):
+        fam_field = '<p class="muted small">已改成成员制，家人密码停用了；成员的密码在 管理 → 成员管理 里改。</p>'
+    else:
+        fam_field = '<label>家人密码（不改留空）<input type="password" name="family_password" placeholder="留空 = 不改"></label>'
     body = f"""<div class="card"><h1>系统设置</h1><p class="muted">这里改的都是随时能改的东西，改完立即生效（端口除外）。</p>
     <p>当前登录地址：<code>{login_url}</code></p>
     <p class="muted small">不知道 UUID 连登录页都看不到，只把这个地址发给家里人。</p>
@@ -659,8 +911,8 @@ def admin_settings():
     <label class="check"><input type="checkbox" name="allow_download" {'checked' if cfg.get('allow_download') else ''}> 允许家人保存到本地（不勾就只能在线看）</label>
     <label>登录地址 UUID <span class="muted small">改了旧地址立即失效，密码不变</span><input name="path_uuid" value="{cfg.get('path_uuid','')}"></label>
     <button type="button" class="btn ghost" onclick="document.querySelector('input[name=path_uuid]').value=crypto.randomUUID()">随机生成新 UUID</button>
-    <label>家人密码（不改留空）<input type="password" name="family_password" placeholder="留空 = 不改"></label>
-    <label>管理密码（不改留空）<input type="password" name="admin_password" placeholder="留空 = 不改"></label>
+    {fam_field}
+    <label>管理密码（不改留空）<span class="muted small">改完后要重新登录</span><input type="password" name="admin_password" placeholder="留空 = 不改"></label>
     <button class="btn big">保存设置</button></form>
     <hr><h2>一键卸载</h2><p class="muted">不想用了，在服务器上跑 <code>bash uninstall.sh</code>（在安装目录里），会停掉服务、删掉程序；视频默认保留在 /opt/video-share/data/videos 里，确认不要了再手动删。</p>
     </div>"""
@@ -676,7 +928,7 @@ def migrate():
     d = disk_info()
     body = f"""<div class="card"><h1>迁移备份</h1>
     <div class="stat"><span>视频 {len(vs)} 个 · {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
-    <h2>备份</h2><p class="muted">含全部视频、密码、设置。</p>
+    <h2>备份</h2><p class="muted">含全部视频、成员、密码、设置。</p>
     <p><a class="btn" href="/admin/export">下载备份</a></p>
     <h2>恢复</h2>
     <form method="post" action="/admin/import" enctype="multipart/form-data"><label>备份文件<input type="file" name="backup" accept=".gz,.tar.gz" required></label>
@@ -707,7 +959,7 @@ def export_all():
 @admin_required
 def export_config():
     cfg = load_config()
-    safe = {k: v for k, v in cfg.items() if "hash" not in k and k != "path_uuid"}
+    safe = {k: v for k, v in cfg.items() if "hash" not in k and k not in ("path_uuid", "members", "secret")}
     safe["note"] = "只导设置，不含密码和视频；整包迁移请用整包备份。"
     return send_file(io.BytesIO(json.dumps(safe, ensure_ascii=False, indent=2).encode("utf-8")),
                      as_attachment=True, download_name="video-share-config.json", mimetype="application/json")
