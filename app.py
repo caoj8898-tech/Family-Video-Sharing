@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.6 - 自拍视频家庭分享
+视频分享 v1.7 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.6"
+VERSION = "v1.7"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -263,6 +263,14 @@ def vis_label(v):
     vt = v.get("visible_to") or []
     return "仅管理员可见" if not vt else "仅：" + "、".join(vt)
 
+def is_exclusive(v):
+    # 仅对一个人可见, 且这个人已经不在成员里了(被管理员删了): 视频现在谁都看不见, 只有管理员能看到.
+    vt = v.get("visible_to") or []
+    return len(vt) == 1 and vt[0] not in member_names()
+
+def ex_badge(v):
+    return ' <span class="tag ex">独享</span>' if is_exclusive(v) else ""
+
 # ---------- templates ----------
 BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -442,11 +450,11 @@ def home():
     def grid_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
         return f"""<a class="vcard" href="/play/{v['id']}"><img src="{thumb}" alt="">
-        <div class="vinfo"><b>{v['title']}</b><span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</span></div></a>"""
+        <div class="vinfo"><b>{v['title']}</b>{ex_badge(v)}<span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</span></div></a>"""
     def row_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
         return f"""<a class="scard" href="/play/{v['id']}"><img src="{thumb}" alt="">
-        <b>{v['title']}</b><span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))}</span></a>"""
+        <b>{v['title']}</b>{ex_badge(v)}<span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))}</span></a>"""
     if q or tag:
         # 搜索或点进某个分类: 网格列表
         cards = "".join(grid_card(v) for v in videos) or '<div class="empty">没有找到视频。</div>'
@@ -498,7 +506,7 @@ def play(vid):
     cfg = load_config()
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
     body = f"""<a class="back" href="/">← 回列表</a>
-    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span><h1>{v['title']}</h1><p class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
+    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     <video controls playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
     <div class="row">{dl}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
@@ -780,7 +788,7 @@ def admin_visibility():
         vt = v.get("visible_to") or []
         chk = "checked" if cur in vt else ""
         _who = "、".join(vt) if vt else "谁都看不见"
-        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">能看：{_who}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">能看：{_who}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
     <p class="muted">看每个人能看哪些视频，随时勾选调整，保存立即生效。不勾的视频谁都看不见；勾了谁，就只有被勾的人能看。</p>
     <p>{tabs}</p>
@@ -838,7 +846,7 @@ def admin_videos():
     for v in load_videos():
         _vt = v.get("visible_to") or []
         _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}" {"checked" if n in _vt else ""}> {n}</label>' for n in _names) or '<span class="muted small">还没加成员</span>'
-        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b><br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · 能看：{vis_label(v)}</span>
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · 能看：{vis_label(v)}</span>
         <form method="post" class="inline"><input type="hidden" name="action" value="rename"><input type="hidden" name="id" value="{v['id']}">
         <input name="title" value="{v['title']}"><input name="tag" list="taglist" value="{v.get('tag', GENERAL_TAG)}" style="width:110px"><button class="btn small">改名/改标签</button></form>
         <form method="post" class="inline"><input type="hidden" name="action" value="visibility"><input type="hidden" name="id" value="{v['id']}">
