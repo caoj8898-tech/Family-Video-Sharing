@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.7 - 自拍视频家庭分享
+视频分享 v1.8 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 """
@@ -19,7 +19,7 @@ VIDEOS_JSON = os.path.join(DATA, "videos.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
-VERSION = "v1.7"
+VERSION = "v1.8"
 PORT = 8090
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
 
@@ -263,13 +263,12 @@ def vis_label(v):
     vt = v.get("visible_to") or []
     return "仅管理员可见" if not vt else "仅：" + "、".join(vt)
 
-def is_exclusive(v):
-    # 仅对一个人可见, 且这个人已经不在成员里了(被管理员删了): 视频现在谁都看不见, 只有管理员能看到.
-    vt = v.get("visible_to") or []
-    return len(vt) == 1 and vt[0] not in member_names()
-
 def ex_badge(v):
-    return ' <span class="tag ex">独享</span>' if is_exclusive(v) else ""
+    # 仅对一个人可见, 且这个人已经被删了: 标上那人的名字 + 独享, 比如 爸爸独享.
+    vt = v.get("visible_to") or []
+    if len(vt) == 1 and vt[0] not in member_names():
+        return f' <span class="tag ex">{vt[0]}独享</span>'
+    return ""
 
 # ---------- templates ----------
 BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
