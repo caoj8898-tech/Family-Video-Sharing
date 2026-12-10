@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.21 - 自拍视频家庭分享
+视频分享 v1.22 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.21"
+    return "v1.22"
 
 VERSION = _app_version()
 PORT = 8090
@@ -862,6 +862,13 @@ def home():
     order += [c for c in sorted(counts) if c not in order]
     if not all_videos:
         body = _push_card + search + ('<div class="empty">还没有视频。管理员点右上角“上传视频”，把手机里拍的视频传上来，家里人就能看了。</div>' if role() == "admin" else '<div class="empty">还没有视频，等管理员上传。</div>')
+        return page("首页", body)
+    # 只有一个标签有视频时 (比如只有大类, 其他标签是 0 个视频):
+    # 首页不分组、不截断、不显示"更多", 全部视频用网格全量显示, 每行 2 个.
+    # 两个以上标签有视频时: 恢复按标签分段, 每段只露两个视频、其余放"更多".
+    if len(order) <= 1:
+        cards = "".join(grid_card(v) for v in videos)
+        body = _push_card + search + f"""<div class="grid">{cards}</div>"""
         return page("首页", body)
     secs = ""
     for c in order:
