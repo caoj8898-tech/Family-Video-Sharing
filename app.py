@@ -1449,7 +1449,7 @@ def play(vid):
   <button class="tbtn-cancel" id="tsheetCancel">取消</button>
 </div>'''
     body = f"""<a class="back" href="/">← 回列表</a>
-    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
+    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> {f'<span class="tag">{vis_label(v)}</span>' if role()=='admin' else ''}{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     {_media}
     <div class="row">{dl}
     {timer_ctl}
