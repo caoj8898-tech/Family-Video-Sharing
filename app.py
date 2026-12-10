@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.29 - 自拍视频家庭分享
+视频分享 v1.30 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.29"
+    return "v1.30"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1329,7 +1329,6 @@ PLAYER_JS = """
     function setSwitch(on){
       sw.classList.toggle('on', !!on);
       knob.style.left = on ? '22px' : '2px';
-      ctl.classList.toggle('on', !!on);
     }
     function markSheet(min){
       sheet.querySelectorAll('.topt[data-min]').forEach(function(o){
@@ -1510,7 +1509,7 @@ def play(vid):
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 1-7 4.6" stroke-linecap="round"/><path d="M4.5 3.5v5h5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button><button class="pplay" id="btnPlay" aria-label="播放"><svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></button><button id="btnFwd" aria-label="前进10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 0 7 4.6" stroke-linecap="round"/><path d="M19.5 3.5v5h-5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button></div>
         <div class="pbar"><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnPip" aria-label="画中画"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg></button></div></div>''' + PLAYER_JS
         # 定时关闭 (v1.28): 苹果拨动开关 + 底部卡片 + 滚轮; 所有人都能用 (管理员和家里人同一个播放页)
-        timer_ctl = '''<div class="timer-ctl" id="timerCtl"><span id="timerLabel">⏱ 定时关闭</span><div class="tswitch" id="tswitch"><div class="tknob" id="tknob"></div></div></div>'''
+        timer_ctl = '''<div class="timer-btn" id="timerCtl"><span id="timerLabel">⏱ 定时关闭</span><div class="tswitch" id="tswitch"><div class="tknob" id="tknob"></div></div></div>'''
         timer_sheet = '''<div class="tsheet-mask" id="tsheetMask" style="display:none"></div>
 <div class="tsheet" id="tsheet" style="display:none">
   <div class="tsheet-handle"></div>

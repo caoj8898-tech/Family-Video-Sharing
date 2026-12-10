@@ -102,9 +102,8 @@ code{background:var(--surface2);padding:2px 6px;border-radius:6px}
 @media(max-width:640px){.vrow{flex-direction:column}.vrow img{width:100%}.inline input{width:100%}.inline input[type=checkbox]{width:auto}}
 
 /* 定时关闭 v1.28: 苹果拨动开关 + 底部卡片 + 滚轮 (iOS 风格, 亮/暗主题都适配) */
-.timer-ctl{flex:1;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;min-width:150px}
-.timer-ctl.on{border-color:#30d158}
-#timerLabel{font-size:14px;color:var(--text);white-space:nowrap;cursor:pointer}
+.timer-btn{display:inline-flex;align-items:center;gap:10px;background:#2563eb;color:#fff;border-radius:10px;padding:6px 16px;font-size:15px;font-weight:600;white-space:nowrap}
+#timerLabel{font-size:15px;color:#fff;white-space:nowrap;cursor:pointer}
 .tswitch{width:51px;height:31px;min-width:51px;border-radius:16px;background:#3a3a3c;position:relative;transition:background .2s;touch-action:none;cursor:pointer}
 .tswitch.on{background:#30d158}
 .tknob{position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35);transition:left .18s}
