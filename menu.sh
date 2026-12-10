@@ -9,8 +9,10 @@ RAW_BASE="${VS_RAW:-https://raw.githubusercontent.com/$REPO/main}"
 BACKUP_DIR="${VS_BACKUP_DIR:-/root}"
 # 菜单文字: 黄字加粗 (v1.12)
 Y=$'\033[1;33m'
+R=$'\033[1;31m'
 N=$'\033[0m'
 say() { printf '%s%s%s\n' "$Y" "$*" "$N"; }
+sayr() { printf '%s%s%s\n' "$R" "$*" "$N"; }
 
 # 隧道 (v1.13): family-video 的 cloudflared 接入, 做成独立服务, 不碰已有的 cloudflared 服务
 TUNNEL_SERVICE="cloudflared-family-video"
@@ -50,7 +52,7 @@ do_status() {
     say "服务: $st"
     say "端口: $port"
     say "视频: $n 个"
-    say "磁盘剩余: ${free:-未知}"
+    sayr "磁盘剩余: ${free:-未知}"
     if health_ok; then say "网页: 正常"; else say "网页: 没响应 (服务可能没起来, 或还没做第一次设置)"; fi
 }
 

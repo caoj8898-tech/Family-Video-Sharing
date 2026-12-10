@@ -1,2 +1,4 @@
 Flask>=3.0
 pywebpush
+Pillow>=10.0
+pillow-heif>=0.13

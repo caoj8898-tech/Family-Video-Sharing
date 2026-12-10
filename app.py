@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.13 - 自拍视频家庭分享
+视频分享 v1.14 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,11 +29,16 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.13"
+    return "v1.14"
 
 VERSION = _app_version()
 PORT = 8090
-ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv"}
+ALLOWED_EXT = {".mp4", ".mov", ".webm", ".m4v", ".mkv", ".heic", ".heif"}
+# 图片 (HEIC 转出来的 JPEG) 在播放页按照片显示, 不走视频播放器
+IMAGE_EXT = {".jpg", ".jpeg"}
+# 分片上传: 每片 5MB (隧道单请求 100MB 上限碰不到, 大文件也能传)
+CHUNK_SIZE = 5 * 1024 * 1024
+TMP_DIR = os.path.join(DATA, "tmp")
 
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"))
 
@@ -160,6 +165,10 @@ def fmt_dur(s):
     h, m = divmod(m, 60)
     return f"{h:02d}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
+def dur_label(v):
+    # 照片没有时长, 列表里显示"照片"而不是空的时长
+    return "照片" if v.get("kind") == "photo" else fmt_dur(v.get("duration"))
+
 GENERAL_TAG = "大类"
 
 def load_tags():
@@ -194,6 +203,121 @@ def make_thumb(path, thumb):
         return os.path.exists(thumb) and os.path.getsize(thumb) > 0
     except Exception:
         return False
+
+def convert_mov_to_mp4(path):
+    """MOV 转 MP4 (H.264 + AAC, faststart, 浏览器都能播). 成功返回新路径, 失败返回 None (保留原 MOV)."""
+    out = os.path.splitext(path)[0] + ".mp4"
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
+                            "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", out],
+                           timeout=600, check=False)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            return out
+    except Exception:
+        pass
+    return None
+
+def convert_heic_to_jpg(path):
+    """HEIC/HEIF 转 JPEG (Pillow + pillow-heif). 成功返回新路径, 失败返回 None."""
+    out = os.path.splitext(path)[0] + ".jpg"
+    try:
+        import pillow_heif
+        pillow_heif.register_heif_opener()
+        from PIL import Image
+        im = Image.open(path)
+        im = im.convert("RGB")
+        im.save(out, "JPEG", quality=90)
+        if os.path.exists(out) and os.path.getsize(out) > 0:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            return out
+    except Exception:
+        pass
+    return None
+
+def make_photo_thumb(jpg_path, thumb):
+    """照片缩略图: 用 Pillow 缩到 640 宽; Pillow 不可用就直接复制原图当封面."""
+    try:
+        from PIL import Image
+        im = Image.open(jpg_path)
+        im = im.convert("RGB")
+        w, h = im.size
+        if w > 640:
+            im = im.resize((640, int(h * 640 / w)), Image.LANCZOS)
+        im.save(thumb, "JPEG", quality=85)
+        return os.path.exists(thumb) and os.path.getsize(thumb) > 0
+    except Exception:
+        try:
+            shutil.copyfile(jpg_path, thumb)
+            return os.path.exists(thumb) and os.path.getsize(thumb) > 0
+        except Exception:
+            return False
+
+def process_upload_file(path, orig_filename, title, tag, vis_list):
+    """上传后的统一处理: 转码 (MOV->MP4 / HEIC->JPEG) -> 封面 -> 建视频记录 -> 推送提醒.
+    返回 (vid, error); 成功时 error 为空."""
+    ext = os.path.splitext(orig_filename)[1].lower()
+    kind = "photo" if ext in (".heic", ".heif") else "video"
+    if ext == ".mov":
+        new_path = convert_mov_to_mp4(path)
+        if new_path:
+            path = new_path
+            ext = ".mp4"
+    elif ext in (".heic", ".heif"):
+        new_path = convert_heic_to_jpg(path)
+        if not new_path:
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+            return None, "HEIC 转 JPEG 失败 (服务器缺 Pillow/pillow-heif), 先在手机相册里把这张照片导出成 JPEG 再传。"
+        path = new_path
+        ext = ".jpg"
+    vid = uuid.uuid4().hex[:12]
+    fname = vid + ext
+    final = os.path.join(VIDEOS_DIR, fname)
+    try:
+        os.rename(path, final)
+    except Exception:
+        try:
+            shutil.move(path, final)
+        except Exception as e:
+            return None, f"保存文件失败: {e}"
+    path = final
+    thumb_name = vid + ".jpg"
+    if kind == "photo":
+        has_thumb = make_photo_thumb(path, os.path.join(THUMBS_DIR, thumb_name))
+        duration = 0
+    else:
+        has_thumb = make_thumb(path, os.path.join(THUMBS_DIR, thumb_name))
+        duration = probe(path)
+    _title = title or os.path.splitext(orig_filename)[0]
+    _tag = tag or GENERAL_TAG
+    if _tag != GENERAL_TAG:
+        _cfg = load_config()
+        _tags = _cfg.get("tags", [])
+        if _tag not in _tags:
+            _tags.append(_tag)
+            _cfg["tags"] = _tags
+            save_config(_cfg)
+    v = {"id": vid, "title": _title, "tag": _tag, "filename": fname,
+         "size": os.path.getsize(path), "duration": duration,
+         "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
+         "visible_to": [x for x in (vis_list or []) if x in member_names()],
+         "kind": kind}
+    vs = load_videos()
+    vs.append(v)
+    save_videos(vs)
+    _vt = v.get("visible_to") or []
+    if _vt:
+        notify_new_video(vid, _title, _vt)
+    return vid, ""
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
@@ -249,7 +373,7 @@ def _check_session():
     if not session.get("role"):
         return None
     p = request.path
-    if p in ("/login", "/logout", "/setup", "/health", "/manifest.json", "/sw.js") or p.startswith("/static/"):
+    if p in ("/login", "/login/admin", "/logout", "/setup", "/health", "/manifest.json", "/sw.js") or p.startswith("/static/"):
         return None
     if not valid_session():
         session.clear()
@@ -511,11 +635,10 @@ def login():
             msg = "密码不对，再试一次。"
     nxt = request.args.get("next", "/")
     if member_mode:
-        opts = "".join(f'<option value="{m["name"]}">{m["name"]}</option>' for m in members)
         fam_form = f"""<h2>家人登录</h2>
         <form method="post"><input type="hidden" name="kind" value="member"><input type="hidden" name="next" value="{nxt}">
-        <label>你的名字<select name="member">{opts}</select></label>
-        <label>密码<input type="password" name="password" placeholder="管理员给你设的密码" autofocus required></label>
+        <label>你的名字<input name="member" placeholder="管理员给你起的名字" autofocus required></label>
+        <label>密码<input type="password" name="password" placeholder="管理员给你设的密码" required></label>
         <button class="btn big">进入</button></form>"""
     else:
         fam_form = """<h2>家人登录</h2><p class="muted">还没加成员。管理员先用管理密码进 管理 → 成员管理 里加人，家里人再用自己的名字和密码进来。</p>"""
@@ -523,12 +646,24 @@ def login():
     <div class="card narrow"><h1>{cfg.get('site_name','视频分享')}</h1><p class="muted">仅家人可见。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     {fam_form}
-    <hr><h2>管理员登录</h2>
-    <form method="post"><input type="hidden" name="kind" value="admin"><input type="hidden" name="next" value="{nxt}">
-    <label>管理密码<input type="password" name="password" placeholder="管理密码" required></label>
-    <button class="btn ghost big">管理员进入</button></form>
+    <p class="muted small"><a href="{secret_prefix()}/login/admin">管理员登录 →</a></p>
     <p class="muted small">手机上点浏览器菜单 → 添加到主屏幕，以后桌面点图标直接进，像 App 一样。</p></div>"""
     return page("登录", body)
+
+@app.route("/login/admin", methods=["GET"])
+def login_admin():
+    # 管理员登录单独一页: 家人登录页不显示管理员入口和成员名单 (隐私)
+    if need_setup():
+        return redirect("/setup")
+    cfg = load_config()
+    nxt = request.args.get("next", "/")
+    body = f"""
+    <div class="card narrow"><h1>{cfg.get('site_name','视频分享')}</h1><p class="muted">管理员登录。</p>
+    <form method="post" action="{secret_prefix()}/login"><input type="hidden" name="kind" value="admin"><input type="hidden" name="next" value="{nxt}">
+    <label>管理密码<input type="password" name="password" placeholder="管理密码" autofocus required></label>
+    <button class="btn big">管理员进入</button></form>
+    <p class="muted small"><a href="{secret_prefix()}/login">← 家人登录</a></p></div>"""
+    return page("管理员登录", body)
 
 @app.route("/logout")
 def logout():
@@ -585,6 +720,13 @@ def push_unsubscribe():
     save_config(cfg)
     return jsonify({"ok": True})
 
+@app.route("/api/disk")
+@admin_required
+def api_disk():
+    # 管理员页面实时显示可用硬盘: 前端每 5 秒轮询这个接口
+    d = disk_info()
+    return jsonify({"ok": True, "total": d["total"], "free": d["free"], "used": d["used"]})
+
 @app.route("/api/unseen")
 @login_required
 def api_unseen():
@@ -609,11 +751,11 @@ def home():
     def grid_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
         return f"""<a class="vcard" href="/play/{v['id']}"><img src="{thumb}" alt="">
-        <div class="vinfo"><b>{v['title']}</b>{ex_badge(v)}<span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</span></div></a>"""
+        <div class="vinfo"><b>{v['title']}</b>{ex_badge(v)}<span>{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</span></div></a>"""
     def row_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
         return f"""<a class="scard" href="/play/{v['id']}"><img src="{thumb}" alt="">
-        <b>{v['title']}</b>{ex_badge(v)}<span>{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))}</span></a>"""
+        <b>{v['title']}</b>{ex_badge(v)}<span>{dur_label(v)} · {fmt_size(v.get('size',0))}</span></a>"""
     if q or tag:
         # 搜索或点进某个分类: 网格列表
         cards = "".join(grid_card(v) for v in videos) or '<div class="empty">没有找到视频。</div>'
@@ -666,9 +808,13 @@ def play(vid):
         mark_seen(session.get("user", ""), vid)
     cfg = load_config()
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
+    if v.get("kind") == "photo":
+        _media = f'<img src="/stream/{vid}" style="width:100%;border-radius:12px" alt="{v["title"]}">'
+    else:
+        _media = f'<video controls playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>'
     body = f"""<a class="back" href="/">← 回列表</a>
-    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
-    <video controls playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
+    <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
+    {_media}
     <div class="row">{dl}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
     <p class="muted small">在线播是边下边播，拖进度条不用等下完；保存到本地后，没网也能看。</p></div>"""
@@ -690,6 +836,8 @@ def stream(vid):
         mime = "video/webm"
     elif v["filename"].lower().endswith(".mov"):
         mime = "video/quicktime"
+    elif v["filename"].lower().endswith((".jpg", ".jpeg")):
+        mime = "image/jpeg"
     if range_h:
         m = re.match(r"bytes=(\d*)-(\d*)", range_h)
         if m:
@@ -732,34 +880,18 @@ def upload():
         else:
             ext = os.path.splitext(f.filename)[1].lower()
             if ext not in ALLOWED_EXT:
-                msg = f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V。"
+                msg = f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"
             else:
                 vid = uuid.uuid4().hex[:12]
-                fname = vid + ext
-                path = os.path.join(VIDEOS_DIR, fname)
-                f.save(path)
-                thumb_name = vid + ".jpg"
-                has_thumb = make_thumb(path, os.path.join(THUMBS_DIR, thumb_name))
-                _title = title or os.path.splitext(f.filename)[0]
-                _tag = request.form.get("tag", "").strip() or GENERAL_TAG
-                if _tag != GENERAL_TAG:
-                    _cfg = load_config()
-                    _tags = _cfg.get("tags", [])
-                    if _tag not in _tags:
-                        _tags.append(_tag)
-                        _cfg["tags"] = _tags
-                        save_config(_cfg)
-                v = {"id": vid, "title": _title, "tag": _tag, "filename": fname,
-                     "size": os.path.getsize(path), "duration": probe(path),
-                     "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
-                     "visible_to": [x for x in request.form.getlist("vis") if x in member_names()]}
-                vs = load_videos()
-                vs.append(v)
-                save_videos(vs)
-                _vt = v.get("visible_to") or []
-                if _vt:
-                    notify_new_video(vid, _title, _vt)
-                return redirect(f"/play/{vid}")
+                tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
+                f.save(tmp_path)
+                vid2, err = process_upload_file(tmp_path, f.filename, title,
+                                                request.form.get("tag", "").strip(),
+                                                request.form.getlist("vis"))
+                if err:
+                    msg = err
+                else:
+                    return redirect(f"/play/{vid2}")
     tag_opts = "".join(f'<option value="{x}">' for x in load_tags())
     _members = member_names()
     if _members:
@@ -767,15 +899,132 @@ def upload():
         vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
-    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，不转码，传完家里人就能看。单个文件建议 2GB 以内。</p>
+    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
-    <form method="post" enctype="multipart/form-data"><label>视频文件<input type="file" name="video" accept="video/*" required></label>
-    <label>标题（不填就用文件名）<input name="title" placeholder="比如：2026 春节家庭聚会"></label>
-    <label>分类标签 <span class="muted small">输入已有的标签名，或写个新名字就新建一个；不填就归到大类</span><input name="tag" list="taglist" placeholder="不填就归到大类"><datalist id="taglist">{tag_opts}</datalist></label>
+    <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" required></label>
+    <label>标题（不填就用文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
+    <label>分类标签 <span class="muted small">输入已有的标签名，或写个新名字就新建一个；不填就归到大类</span><input name="tag" id="uptag" list="taglist" placeholder="不填就归到大类"><datalist id="taglist">{tag_opts}</datalist></label>
     {vis_html}
-    <button class="btn big">开始上传</button></form>
-    <p class="muted small">上传时别关页面，大文件要等一会儿；传完自动跳到播放页。</p></div>"""
+    <button class="btn big" id="upbtn">开始上传</button></form>
+    <div id="upprog" style="display:none;margin-top:12px"><div style="height:10px;background:#223;border-radius:5px;overflow:hidden"><div id="upbar" style="height:100%;width:0%;background:#2f7df6"></div></div><p class="muted small" id="uptext">准备上传…</p></div>
+    <p class="muted small">大文件分片传，上传时别关页面；传完自动跳到播放页。</p></div>
+    <script>
+    (function(){{
+      var form = document.getElementById('upform');
+      if(!form || !window.fetch || !window.FormData) return;
+      form.addEventListener('submit', function(ev){{
+        var file = document.getElementById('upfile').files[0];
+        if(!file) return;
+        ev.preventDefault();
+        var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
+            bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
+        btn.disabled = true; prog.style.display = 'block';
+        var prefix = location.pathname.replace(/\\/+$/, '').replace(/\\/upload$/, '');
+        var CHUNK = 5*1024*1024;
+        var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
+        var total = Math.max(1, Math.ceil(file.size / CHUNK));
+        function setProg(i){{
+          var pct = Math.round(i/total*100);
+          bar.style.width = pct + '%';
+          txt.textContent = '上传中 ' + pct + '% (' + i + '/' + total + ' 片，' + (file.size/1048576).toFixed(1) + ' MB)';
+        }}
+        setProg(0);
+        var chain = Promise.resolve();
+        for(var i=0;i<total;i++){{
+          (function(i){{
+            chain = chain.then(function(){{
+              var fd = new FormData();
+              fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
+              fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
+              return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
+                if(!r.ok) throw new Error('第 ' + (i+1) + ' 片传失败 (HTTP ' + r.status + ')');
+                return r.json();
+              }}).then(function(){{ setProg(i+1); }});
+            }});
+          }})(i);
+        }}
+        chain.then(function(){{
+          txt.textContent = '快传完了，正在拼起来…';
+          var fd = new FormData();
+          fd.append('uid', uid); fd.append('filename', file.name);
+          fd.append('title', document.getElementById('uptitle').value);
+          fd.append('tag', document.getElementById('uptag').value);
+          document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ fd.append('vis', c.value); }});
+          return fetch(prefix + '/upload/complete', {{method:'POST', body:fd}});
+        }}).then(function(r){{ return r.json().then(function(j){{ return {{r:r, j:j}}; }}); }}).then(function(o){{
+          if(o.j && o.j.ok){{ location.href = o.j.url; }}
+          else {{ txt.textContent = '上传失败：' + ((o.j && o.j.error) || ('HTTP ' + o.r.status)) + '，请重试。'; btn.disabled = false; }}
+        }}).catch(function(e){{
+          txt.textContent = '上传失败：' + e.message + '，请重试（网络断了可以重新点开始上传）。'; btn.disabled = false;
+        }});
+      }});
+    }})();
+    </script>"""
     return page("上传视频", body)
+
+@app.route("/upload/chunk", methods=["POST"])
+@admin_required
+def upload_chunk():
+    # 分片上传: 一片 5MB, 存到 data/tmp/<uid>/<idx>.part, 拼完再处理
+    uid = (request.form.get("uid") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid):
+        return jsonify({"ok": False, "error": "bad uid"}), 400
+    try:
+        idx = int(request.form.get("idx", "0"))
+        total = int(request.form.get("total", "1"))
+    except Exception:
+        return jsonify({"ok": False, "error": "bad idx"}), 400
+    if idx < 0 or idx >= total or total < 1 or total > 2000:
+        return jsonify({"ok": False, "error": "bad range"}), 400
+    f = request.files.get("chunk")
+    if not f:
+        return jsonify({"ok": False, "error": "no chunk"}), 400
+    d = os.path.join(TMP_DIR, uid)
+    os.makedirs(d, exist_ok=True)
+    f.save(os.path.join(d, f"{idx}.part"))
+    return jsonify({"ok": True, "received": idx})
+
+@app.route("/upload/complete", methods=["POST"])
+@admin_required
+def upload_complete():
+    uid = (request.form.get("uid") or "").strip()
+    filename = (request.form.get("filename") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid) or not filename:
+        return jsonify({"ok": False, "error": "参数不对"}), 400
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_EXT:
+        return jsonify({"ok": False, "error": f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"}), 400
+    d = os.path.join(TMP_DIR, uid)
+    parts = sorted([p for p in os.listdir(d)] if os.path.isdir(d) else [])
+    if not parts:
+        return jsonify({"ok": False, "error": "还没收到任何分片，请重新上传。"}), 400
+    # 按序号拼起来, 缺片就报错
+    idxs = []
+    for p in parts:
+        try:
+            idxs.append(int(p.split(".")[0]))
+        except Exception:
+            pass
+    if sorted(idxs) != list(range(len(idxs))):
+        return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
+    vid = uuid.uuid4().hex[:12]
+    tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
+    try:
+        with open(tmp_path, "wb") as out:
+            for i in sorted(idxs):
+                with open(os.path.join(d, f"{i}.part"), "rb") as pf:
+                    shutil.copyfileobj(pf, out)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"拼文件失败: {e}"}), 500
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    vid2, err = process_upload_file(tmp_path, filename,
+                                    request.form.get("title", "").strip(),
+                                    request.form.get("tag", "").strip(),
+                                    request.form.getlist("vis"))
+    if err:
+        return jsonify({"ok": False, "error": err}), 400
+    return jsonify({"ok": True, "url": f"{secret_prefix()}/play/{vid2}"})
 
 @app.route("/admin")
 @admin_required
@@ -783,7 +1032,8 @@ def admin_home():
     vs = load_videos()
     total = sum(v.get("size", 0) for v in vs)
     d = disk_info()
-    body = f"""<a class="back" href="/">← 回首页</a><h1>管理</h1><div class="stat"><span>视频 {len(vs)} 个</span><span>共 {fmt_size(total)}</span><span>磁盘剩余 {d['free']}</span></div>
+    body = f"""<a class="back" href="/">← 回首页</a><h1>管理</h1><div class="stat"><span>视频 {len(vs)} 个</span><span>共 {fmt_size(total)}</span><span id="diskfree">磁盘剩余 {d['free']}</span></div>
+    <script>(function(){{var el=document.getElementById('diskfree');if(!el)return;function up(){{fetch('{secret_prefix()}/api/disk').then(function(r){{return r.json();}}).then(function(j){{if(j&&j.free)el.textContent='磁盘剩余 '+j.free+'（总 '+j.total+'，已用 '+j.used+'）';}}).catch(function(){{}});}}setInterval(up,5000);}})();</script>
     <div class="menu">
     <a class="mitem" href="/upload"><b>上传视频</b><span>把新拍的视频传上来</span></a>
     <a class="mitem" href="/admin/videos"><b>视频管理</b><span>改名、删除视频、改谁能看</span></a>
