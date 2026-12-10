@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.27 - 自拍视频家庭分享
+视频分享 v1.28 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.27"
+    return "v1.28"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1216,6 +1216,157 @@ PLAYER_JS = """
     v.addEventListener('play', updPos);
     v.addEventListener('pause', updPos);
   })();
+  // 定时关闭 (v1.28, 方案二: 拨开直接开始, 默认 30 分钟, 以后按上次的时长; 点倒计时弹卡片改时长).
+  // 所有人都能用 (管理员和家里人同一个播放页, 纯前端, 不分身份).
+  // 前台和熄屏/后台都有效: 用结束时间戳 (Date.now) 验, 每秒查一次 + 播的时候 timeupdate 也查 +
+  // 切回前台再查一次, 后台定时器被节流也漏不掉; 到时间只暂停视频 (声音和画面同时停),
+  // 不退出页面, 点播放随时能接着放.
+  (function(){
+    var ctl = document.getElementById('timerCtl');
+    if(!ctl) return;
+    var sw = document.getElementById('tswitch'), knob = document.getElementById('tknob'),
+        label = document.getElementById('timerLabel'),
+        sheet = document.getElementById('tsheet'), mask = document.getElementById('tsheetMask'),
+        sub = document.getElementById('tsheetSub'), picker = document.getElementById('tpicker'),
+        stopRow = document.getElementById('tStop');
+    var LS_KEY = 'fv_sleep_timer_min';
+    var DEFAULT_MIN = 30;
+    var endTime = 0, curMin = 0, checkId = null;
+    function lastMin(){
+      try { var n = parseInt(localStorage.getItem(LS_KEY), 10); if(n >= 1 && n <= 1439) return n; } catch(e){}
+      return DEFAULT_MIN;
+    }
+    function saveMin(n){ try { localStorage.setItem(LS_KEY, String(n)); } catch(e){} }
+    function fmt(s){ s = Math.max(0, Math.floor(s)); var m = Math.floor(s/60), x = s%60; return String(m).padStart(2,'0') + ':' + String(x).padStart(2,'0'); }
+    function showLeft(){
+      if(!endTime) return;
+      label.textContent = '⏱ ' + fmt((endTime - Date.now()) / 1000);
+    }
+    function setSwitch(on){
+      sw.classList.toggle('on', !!on);
+      knob.style.left = on ? '22px' : '2px';
+      ctl.classList.toggle('on', !!on);
+    }
+    function markSheet(min){
+      sheet.querySelectorAll('.topt[data-min]').forEach(function(o){
+        var c = o.querySelector('.tchk');
+        if(c) c.textContent = (parseInt(o.dataset.min, 10) === min) ? '✓' : '';
+      });
+      stopRow.style.display = min ? 'block' : 'none';
+      sub.textContent = min ? ('正在按 ' + min + ' 分钟倒计时，点一行换时长') : '点一行设时长';
+    }
+    function startTimer(min){
+      curMin = min; saveMin(min);
+      endTime = Date.now() + min * 60000;
+      setSwitch(true);
+      showLeft();
+      if(checkId) clearInterval(checkId);
+      checkId = setInterval(checkTimer, 1000);
+      markSheet(min);
+    }
+    function stopTimer(expired){
+      if(checkId){ clearInterval(checkId); checkId = null; }
+      endTime = 0; curMin = 0;
+      setSwitch(false);
+      label.textContent = '⏱ 定时关闭';
+      markSheet(null);
+      if(expired){
+        // 到时间: 只暂停, 声音和画面同时停; 不退出页面, 点播放随时能接着放
+        v.pause();
+      }
+    }
+    function checkTimer(){
+      if(!endTime) return;
+      if(Date.now() >= endTime){ stopTimer(true); return; }
+      showLeft();
+    }
+    // 开关: 点按切换; 拖动圆钮滑到哪边算哪边
+    var dragging = false, startX = 0, startLeft = 2, moved = 0;
+    function px(e){ return e.touches ? e.touches[0].clientX : e.clientX; }
+    sw.addEventListener('pointerdown', function(e){
+      dragging = true; moved = 0; startX = px(e);
+      startLeft = parseInt(knob.style.left || '2', 10);
+      knob.style.transition = 'none';
+      if(sw.setPointerCapture) sw.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    sw.addEventListener('pointermove', function(e){
+      if(!dragging) return;
+      var dx = px(e) - startX; moved = Math.max(moved, Math.abs(dx));
+      knob.style.left = Math.max(2, Math.min(22, startLeft + dx)) + 'px';
+    });
+    function endDrag(){
+      if(!dragging) return; dragging = false; knob.style.transition = 'left .18s';
+      var cur = parseInt(knob.style.left || '2', 10);
+      if(moved < 5){ toggleTimer(); }
+      else if(cur >= 12){ if(!endTime) startTimer(lastMin()); }
+      else { if(endTime) stopTimer(false); }
+    }
+    sw.addEventListener('pointerup', endDrag);
+    sw.addEventListener('pointercancel', function(){ dragging = false; knob.style.transition = 'left .18s'; knob.style.left = (endTime ? '22px' : '2px'); });
+    function toggleTimer(){
+      if(endTime){ stopTimer(false); }
+      else { startTimer(lastMin()); }
+    }
+    // 点倒计时数字 (已定时时) 打开卡片改时长
+    label.addEventListener('click', function(){
+      if(endTime) openSheet();
+    });
+    function openSheet(){
+      markSheet(curMin);
+      picker.style.display = 'none';
+      sheet.style.display = 'block'; mask.style.display = 'block';
+    }
+    function closeSheet(){
+      sheet.style.display = 'none'; mask.style.display = 'none'; picker.style.display = 'none';
+    }
+    mask.addEventListener('click', closeSheet);
+    document.getElementById('tsheetCancel').addEventListener('click', closeSheet);
+    stopRow.addEventListener('click', function(){ stopTimer(false); closeSheet(); });
+    sheet.querySelectorAll('.topt[data-min]').forEach(function(o){
+      o.addEventListener('click', function(){
+        startTimer(parseInt(o.dataset.min, 10));
+        closeSheet();
+      });
+    });
+    // 自定义滚轮: 小时 0-23, 分钟 0-59
+    var wheelH = document.getElementById('twheelH'), wheelM = document.getElementById('twheelM');
+    function buildWheel(el, n, def){
+      var html = '<div style="height:57px"></div>';
+      for(var i = 0; i < n; i++) html += '<div class="twitem" data-v="' + i + '">' + i + '</div>';
+      html += '<div style="height:57px"></div>';
+      el.innerHTML = html;
+      el.scrollTop = def * 36;
+      el.addEventListener('scroll', function(){
+        var idx = Math.round(el.scrollTop / 36);
+        el.querySelectorAll('.twitem').forEach(function(it){
+          it.classList.toggle('sel', parseInt(it.dataset.v, 10) === idx);
+        });
+        el._val = idx;
+      });
+      el._val = def;
+      setTimeout(function(){ el.dispatchEvent(new Event('scroll')); }, 50);
+    }
+    buildWheel(wheelH, 24, 0);
+    buildWheel(wheelM, 60, 30);
+    document.getElementById('tCustomRow').addEventListener('click', function(){
+      picker.style.display = picker.style.display === 'none' ? 'block' : 'none';
+    });
+    document.getElementById('tpickerOk').addEventListener('click', function(){
+      var h = wheelH._val || 0, m = wheelM._val || 0;
+      var total = h * 60 + m;
+      if(total < 1) return;
+      startTimer(total);
+      closeSheet();
+    });
+    // 后台/熄屏也有效: 播的时候 timeupdate 也验; 切回前台再验一次
+    v.addEventListener('timeupdate', function(){
+      if(endTime && Date.now() >= endTime) stopTimer(true);
+    });
+    document.addEventListener('visibilitychange', function(){
+      if(!document.hidden) checkTimer();
+    });
+  })();
   // 观看日志: 成员看视频时, 每 10 秒往服务器报一次看到哪 + 这 10 秒实际播了多久;
   // 暂停、播完、切后台、关页面时再补报一次. 只记成员, 管理员不记 (服务器那边也拦一道).
   // played 只累计真正播的时间: 快进跳过的部分不算 (一次最多记 2 秒), 倒回去重看不扣.
@@ -1265,6 +1416,8 @@ def play(vid):
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
     if v.get("kind") == "photo":
         _media = f'<img src="/stream/{vid}" style="width:100%;border-radius:12px" alt="{v["title"]}">'
+        timer_ctl = ""
+        timer_sheet = ""
     else:
         # 自定义播放器: 静音左上, 全屏右上 (和原来系统播放器对换); 全屏强制横屏
         _media = f'''<div class="player" id="player"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
@@ -1272,12 +1425,37 @@ def play(vid):
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 1-7 4.6" stroke-linecap="round"/><path d="M4.5 3.5v5h5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button><button class="pplay" id="btnPlay" aria-label="播放"><svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></button><button id="btnFwd" aria-label="前进10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 0 7 4.6" stroke-linecap="round"/><path d="M19.5 3.5v5h-5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button></div>
         <div class="pbar"><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnPip" aria-label="画中画"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg></button></div></div>''' + PLAYER_JS
+        # 定时关闭 (v1.28): 苹果拨动开关 + 底部卡片 + 滚轮; 所有人都能用 (管理员和家里人同一个播放页)
+        timer_ctl = '''<div class="timer-ctl" id="timerCtl"><span id="timerLabel">⏱ 定时关闭</span><div class="tswitch" id="tswitch"><div class="tknob" id="tknob"></div></div></div>'''
+        timer_sheet = '''<div class="tsheet-mask" id="tsheetMask" style="display:none"></div>
+<div class="tsheet" id="tsheet" style="display:none">
+  <div class="tsheet-handle"></div>
+  <div class="tsheet-title">定时关闭</div>
+  <div class="tsheet-sub" id="tsheetSub">点一行设时长</div>
+  <div class="tsheet-opts">
+    <div class="topt" data-min="10">10分钟 <span class="tchk"></span></div>
+    <div class="topt" data-min="30">30分钟 <span class="tchk"></span></div>
+    <div class="topt" data-min="60">60分钟 <span class="tchk"></span></div>
+    <div class="topt" id="tCustomRow">自定义… <span class="tarrow">›</span></div>
+  </div>
+  <div class="tpicker" id="tpicker" style="display:none">
+    <div class="twheels">
+      <div class="twheel" id="twheelH"></div><span class="twunit">小时</span>
+      <div class="twheel" id="twheelM"></div><span class="twunit">分钟</span>
+    </div>
+    <button class="tbtn-primary" id="tpickerOk">确定</button>
+  </div>
+  <div class="tstop" id="tStop" style="display:none">取消定时</div>
+  <button class="tbtn-cancel" id="tsheetCancel">取消</button>
+</div>'''
     body = f"""<a class="back" href="/">← 回列表</a>
     <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     {_media}
     <div class="row">{dl}
+    {timer_ctl}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
-    <p class="muted small">在线播是边下边播，拖进度条不用等下完；保存到本地后，没网也能看。</p></div>"""
+    <p class="muted small">在线播是边下边播，拖进度条不用等下完；保存到本地后，没网也能看。</p></div>
+    {timer_sheet}"""
     return page(v["title"], body)
 
 @app.route("/stream/<vid>")

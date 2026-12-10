@@ -100,3 +100,31 @@ video{width:100%;border-radius:10px;background:#000;max-height:60vh}
 .steps li{margin:8px 0;line-height:1.6}
 code{background:var(--surface2);padding:2px 6px;border-radius:6px}
 @media(max-width:640px){.vrow{flex-direction:column}.vrow img{width:100%}.inline input{width:100%}.inline input[type=checkbox]{width:auto}}
+
+/* 定时关闭 v1.28: 苹果拨动开关 + 底部卡片 + 滚轮 (iOS 风格, 亮/暗主题都适配) */
+.timer-ctl{flex:1;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:8px 10px;min-width:150px}
+.timer-ctl.on{border-color:#30d158}
+#timerLabel{font-size:14px;color:var(--text);white-space:nowrap;cursor:pointer}
+.tswitch{width:51px;height:31px;min-width:51px;border-radius:16px;background:#3a3a3c;position:relative;transition:background .2s;touch-action:none;cursor:pointer}
+.tswitch.on{background:#30d158}
+.tknob{position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35);transition:left .18s}
+.tsheet{position:fixed;left:0;right:0;bottom:0;z-index:60;background:var(--surface2);border-radius:22px 22px 0 0;padding:6px 0 calc(12px + env(safe-area-inset-bottom));box-shadow:0 -8px 30px rgba(0,0,0,.5)}
+.tsheet-mask{position:fixed;inset:0;z-index:55;background:rgba(0,0,0,.4)}
+.tsheet-handle{width:36px;height:5px;border-radius:3px;background:#48484a;margin:6px auto 8px}
+.tsheet-title{text-align:center;font-size:16px;font-weight:600;color:var(--text);padding:2px 0 4px}
+.tsheet-sub{text-align:center;font-size:13px;color:var(--muted);padding-bottom:10px}
+.tsheet-opts{margin:0 12px;background:var(--surface);border:1px solid var(--border);border-radius:14px;overflow:hidden}
+.topt{display:flex;justify-content:space-between;align-items:center;padding:13px 14px;font-size:16px;color:var(--text);border-bottom:1px solid var(--border);cursor:pointer}
+.topt:last-child{border-bottom:none}
+.tchk{color:#0a84ff;font-weight:700}
+.tarrow{color:var(--muted)}
+.tpicker{margin:10px 12px 0;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:8px 6px 10px}
+.twheels{display:flex;align-items:center;position:relative}
+.twheel{flex:1;height:150px;overflow-y:auto;scroll-snap-type:y mandatory;scrollbar-width:none}
+.twheel::-webkit-scrollbar{display:none}
+.twitem{height:36px;line-height:36px;text-align:center;font-size:20px;color:var(--muted);scroll-snap-align:center}
+.twitem.sel{color:var(--text);font-weight:700;font-size:22px}
+.twunit{color:var(--text);font-size:15px;width:34px;text-align:center}
+.tbtn-primary{width:100%;background:#0a84ff;color:#fff;border:none;border-radius:12px;padding:11px 0;font-size:16px;font-weight:600;margin-top:8px;cursor:pointer}
+.tstop{margin:10px 12px 0;background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:13px 14px;font-size:16px;color:#ff453a;text-align:center;cursor:pointer}
+.tbtn-cancel{width:calc(100% - 24px);margin:10px 12px 0;background:var(--surface);border:1px solid var(--border);color:#0a84ff;border-radius:14px;padding:13px 0;font-size:16px;font-weight:600;cursor:pointer}
