@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.31 - 自拍视频家庭分享
+视频分享 v1.32 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.31"
+    return "v1.32"
 
 VERSION = _app_version()
 PORT = 8090
@@ -663,6 +663,12 @@ function expand(){ state.style.display=''; }
 function collapse(){ state.style.display='none'; }
 function scheduleCollapse(ms){ clearTimeout(collapseTimer); collapseTimer=setTimeout(collapse, ms); }
 function say(t){if(state)state.textContent=t;}
+// 通知被拒后浏览器不会再弹窗, 只能去系统设置里改回来; iPhone 和 Chrome 的入口不一样, 按系统给提示.
+function isIOS(){ return /iPhone|iPad|iPod/.test(navigator.userAgent || ''); }
+function deniedMsg(){
+  if(isIOS()) return '通知被拒了：去 iPhone 设置 → 通知 → 视频分享，打开“允许通知”，再回来点开关。列表里没有“视频分享”，就删掉主屏幕图标，用 Safari 重新添加到主屏幕，再点开关选允许。';
+  return '通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来开提醒。';
+}
 label.addEventListener('click', function(){
   clearTimeout(collapseTimer);
   if(state.style.display==='none'){ expand(); }
@@ -693,12 +699,12 @@ if(missing.length){
   say('这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里开提醒。');
   return;
 }
-function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){setSwitch(true);say('提醒已开启：上传新视频后图标上会出现数字。');}else{setSwitch(false);say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'管理员上传新视频后，主屏幕图标上会出现数字提醒。');}}).catch(function(){});}
+function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){setSwitch(true);say('提醒已开启：上传新视频后图标上会出现数字。');}else{setSwitch(false);say((Notification.permission==='denied')?deniedMsg():'管理员上传新视频后，主屏幕图标上会出现数字提醒。');}}).catch(function(){});}
 function enable(){
   if(busy) return; busy=true;
   expand();
   say('正在开启…');
-  if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来开提醒。');setSwitch(false);busy=false;scheduleCollapse(6000);return;}
+  if(Notification.permission==='denied'){say(deniedMsg());setSwitch(false);busy=false;scheduleCollapse(6000);return;}
   var done=false;
   function fail(msg){if(!done){done=true;say(msg);setSwitch(false);busy=false;scheduleCollapse(6000);}}
   // 整个流程 15 秒没完成就报超时: 有些安卓 Chrome 上 requestPermission() 弹不出窗口也不返回, 不能一直卡在“正在开启…”
@@ -723,7 +729,10 @@ function disable(){
   getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){busy=false;if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});say('提醒已关闭。');refresh();scheduleCollapse(3000);}).catch(function(){busy=false;say('关闭失败，刷新页面再试。');refresh();scheduleCollapse(6000);});
 }
 // 开关: 点按切换; 拖动圆钮滑到哪边算哪边
-var dragging=false, startX=0, startLeft=2, moved=0;
+// iOS Safari: pointerdown 里调 preventDefault() 会让它把这次触摸取消掉 (走 pointercancel 而不是 pointerup),
+// 开关就拨不动. CSS 里已有 touch-action:none 防滚动, 不用 preventDefault.
+// 再加一个 click 兜底: 万一 pointerup 没触发, 点按也能切换; 刚被 pointer 处理过的不重复.
+var dragging=false, startX=0, startLeft=2, moved=0, lastPointerEnd=0;
 function px(e){ return e.touches ? e.touches[0].clientX : e.clientX; }
 sw.addEventListener('pointerdown', function(e){
   if(busy) return;
@@ -731,7 +740,6 @@ sw.addEventListener('pointerdown', function(e){
   startLeft=parseInt(knob.style.left||'2',10);
   knob.style.transition='none';
   if(sw.setPointerCapture) sw.setPointerCapture(e.pointerId);
-  e.preventDefault();
 });
 sw.addEventListener('pointermove', function(e){
   if(!dragging) return;
@@ -740,6 +748,7 @@ sw.addEventListener('pointermove', function(e){
 });
 function endDrag(){
   if(!dragging) return; dragging=false; knob.style.transition='left .18s';
+  lastPointerEnd=Date.now();
   var cur=parseInt(knob.style.left||'2',10);
   var wantOn;
   if(moved<5){ wantOn=!on; }
@@ -750,6 +759,12 @@ function endDrag(){
 }
 sw.addEventListener('pointerup', endDrag);
 sw.addEventListener('pointercancel', function(){ dragging=false; knob.style.transition='left .18s'; knob.style.left=(on?'22px':'2px'); });
+sw.addEventListener('click', function(){
+  if(Date.now()-lastPointerEnd<500) return;
+  if(busy) return;
+  if(on){ setSwitch(false); disable(); }
+  else { setSwitch(true); enable(); }
+});
 refresh();
 })();</script>"""
 
@@ -1364,14 +1379,16 @@ PLAYER_JS = """
       showLeft();
     }
     // 开关: 点按切换; 拖动圆钮滑到哪边算哪边
-    var dragging = false, startX = 0, startLeft = 2, moved = 0;
+    // iOS Safari: pointerdown 里调 preventDefault() 会让它把这次触摸取消掉 (走 pointercancel 而不是 pointerup),
+    // 开关就拨不动. CSS 里已有 touch-action:none 防滚动, 不用 preventDefault.
+    // 再加一个 click 兜底: 万一 pointerup 没触发, 点按也能切换; 刚被 pointer 处理过的不重复.
+    var dragging = false, startX = 0, startLeft = 2, moved = 0, lastPointerEnd = 0;
     function px(e){ return e.touches ? e.touches[0].clientX : e.clientX; }
     sw.addEventListener('pointerdown', function(e){
       dragging = true; moved = 0; startX = px(e);
       startLeft = parseInt(knob.style.left || '2', 10);
       knob.style.transition = 'none';
       if(sw.setPointerCapture) sw.setPointerCapture(e.pointerId);
-      e.preventDefault();
     });
     sw.addEventListener('pointermove', function(e){
       if(!dragging) return;
@@ -1380,6 +1397,7 @@ PLAYER_JS = """
     });
     function endDrag(){
       if(!dragging) return; dragging = false; knob.style.transition = 'left .18s';
+      lastPointerEnd = Date.now();
       var cur = parseInt(knob.style.left || '2', 10);
       if(moved < 5){ toggleTimer(); }
       else if(cur >= 12){ if(!endTime) startTimer(lastMin()); }
@@ -1387,6 +1405,10 @@ PLAYER_JS = """
     }
     sw.addEventListener('pointerup', endDrag);
     sw.addEventListener('pointercancel', function(){ dragging = false; knob.style.transition = 'left .18s'; knob.style.left = (endTime ? '22px' : '2px'); });
+    sw.addEventListener('click', function(){
+      if(Date.now() - lastPointerEnd < 500) return;
+      toggleTimer();
+    });
     function toggleTimer(){
       if(endTime){ stopTimer(false); }
       else { startTimer(lastMin()); }

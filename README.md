@@ -1,10 +1,10 @@
-# 视频分享 (Family Video Sharing) v1.31
+# 视频分享 (Family Video Sharing) v1.32
 
 仓库: https://github.com/caoj8898-tech/Family-Video-Sharing
 
 ## 功能
 
-- 定时关闭终于能点了：之前 v1.28 起定时就从来没跑起来过——播放器那段脚本拼在定时按钮 HTML 前面，脚本跑的时候按钮还没解析出来，`getElementById` 拿到空，整段定时直接 return，点哪都没反应、拖也不行。这版把脚本挪到页面最后，等按钮和卡片都解析完了再跑。已用真浏览器实测：点文字开始、点开关开始/停止、鼠标拖开关、点倒计时弹卡片、设 1 分钟到时间真停
+- 手机 Safari 点开关没反应，修了：开关用的 pointerdown 里调了 preventDefault()，iOS Safari 上这句话会让它把这次触摸取消掉（走 pointercancel 而不是 pointerup），开关就拨不动；桌面 Chrome 没这个毛病。改成去掉 preventDefault()（CSS 里已有 touch-action:none 防滚动），再加一个 click 兜底，点按一定能切换；提醒开关和定时开关都这么改。另：通知被拒后的提示按手机系统分开写——iPhone 显示“去 iPhone 设置 → 通知 → 视频分享，打开允许通知”，Chrome 还是原来的 Chrome 步骤
 - 播放页可见范围字只给管理员看，家里人看不到
 - 新视频提醒：苹果拨动开关，平时只留一行，点标题展开；拨开关自动展开，成功 3 秒缩回，失败 6 秒缩回；不支持推送的手机开关是灰的
 - 时间都用北京时间（UTC+8）；旧时间升级后第一次启动自动转过去，只转一次
