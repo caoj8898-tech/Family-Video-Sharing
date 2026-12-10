@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.24 - 自拍视频家庭分享
+视频分享 v1.25 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.24"
+    return "v1.25"
 
 VERSION = _app_version()
 PORT = 8090
@@ -968,13 +968,15 @@ PLAYER_JS = """
       alert('用手机自带的投屏：iPhone 控制中心 → 屏幕镜像；华为/安卓下拉控制中心 → 无线投屏；Chrome 菜单 → 投放。先把视频全屏再投，电视上只显示视频。');
     }
   }
-  // 画中画 (底部右端): 标准网页接口, iPhone Safari / Chrome / 安卓 / 华为浏览器都能调;
-  // 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 浏览器也是 Chromium 内核, 理论上也能用. 不支持就提示一句.
-  // iOS Safari: 标准接口常直接拒绝 (视频暂停/假全屏时), 被拒了要接着试 webkit 接口, 不能就此放弃;
-  // 退出也要认 webkit 状态, 不然 iPhone 上进了画中画再点退不出来.
+  // 画中画 (底部右端): iOS Safari 优先用 webkit 接口, 其他浏览器用标准接口.
+  // 新版 iOS Safari 上标准接口 requestPictureInPicture 常挂起不返回也不报错,
+  // v1.24 先试标准接口就卡在那, webkit fallback 永远走不到, 按钮像死了一样;
+  // 所以 iOS 直接走 webkit, 跳过标准接口. 进画中画前先保证视频在播 (iOS 要求).
+  // 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 浏览器也是 Chromium 内核, 走标准接口. 不支持就提示一句.
   if(btnPip){
     btnPip.addEventListener('click', function(e){
       e.stopPropagation();
+      // 已在画中画 -> 退出 (标准接口 + iOS webkit 接口都认)
       if(document.pictureInPictureElement){
         document.exitPictureInPicture().catch(function(){});
         return;
@@ -983,21 +985,40 @@ PLAYER_JS = """
         v.webkitSetPresentationMode('inline');
         return;
       }
-      if(v.requestPictureInPicture){
-        v.requestPictureInPicture().catch(function(){
-          if(v.webkitSetPresentationMode){
-            try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err){ alert('这个浏览器不支持画中画。'); }
-          } else {
-            alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。');
-          }
-        });
-        return;
+      function enterPip(){
+        var isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+        // iOS: 直接用 webkit 接口 (标准接口在 iOS 上会挂起, 按钮没反应)
+        if(isIOS && v.webkitSetPresentationMode){
+          try { v.webkitSetPresentationMode('picture-in-picture'); return; }
+          catch(err){ /* 往下试标准接口 */ }
+        }
+        if(v.requestPictureInPicture){
+          v.requestPictureInPicture().catch(function(){
+            if(v.webkitSetPresentationMode){
+              try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err2){ alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。'); }
+            } else {
+              alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。');
+            }
+          });
+          return;
+        }
+        if(v.webkitSetPresentationMode){
+          try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err){ alert('这个浏览器不支持画中画。'); }
+          return;
+        }
+        alert('这个浏览器不支持画中画。');
       }
-      if(v.webkitSetPresentationMode){
-        try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err){ alert('这个浏览器不支持画中画。'); }
-        return;
+      // iOS 要求视频在播才能进画中画: 暂停着就先播起来, 播起来了再进
+      if(v.paused){
+        var pr = v.play();
+        if(pr && pr.then){
+          pr.then(function(){ enterPip(); }).catch(function(){ alert('画中画没打开：视频播不起来，先点播放再试。'); });
+        } else {
+          enterPip();
+        }
+      } else {
+        enterPip();
       }
-      alert('这个浏览器不支持画中画。');
     });
   }
   seek.addEventListener('input', function(){ if(v.duration) v.currentTime = seek.value / 1000 * v.duration; });
