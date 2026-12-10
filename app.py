@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.19 - 自拍视频家庭分享
+视频分享 v1.20 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.19"
+    return "v1.20"
 
 VERSION = _app_version()
 PORT = 8090
@@ -366,6 +366,13 @@ def secret_prefix():
     if cfg.get("setup_done") and cfg.get("path_uuid"):
         return "/" + cfg["path_uuid"]
     return ""
+
+def _cast_sig(vid, exp):
+    # 投屏签名: HMAC(secret, vid|exp), 电视/Chromecast 那头不用登录也能拉视频, 10 分钟有效.
+    # secret 只在服务端, 链接猜不出来, 过期就失效, 风险只限一个视频、十分钟.
+    import hmac as _hmac
+    key = (load_config().get("secret") or "").encode()
+    return _hmac.new(key, f"{vid}|{exp}".encode(), hashlib.sha256).hexdigest()
 
 def need_setup():
     return not load_config().get("setup_done")
@@ -891,7 +898,8 @@ PLAYER_JS = """
   if(!v || !p) return;
   var btnPlay = document.getElementById('btnPlay'), btnMute = document.getElementById('btnMute'),
       btnFs = document.getElementById('btnFs'), btnBack = document.getElementById('btnBack'),
-      btnFwd = document.getElementById('btnFwd'), seek = document.getElementById('seek'),
+      btnFwd = document.getElementById('btnFwd'), btnCast = document.getElementById('btnCast'),
+      seek = document.getElementById('seek'),
       tCur = document.getElementById('tCur'), tDur = document.getElementById('tDur');
   function fmt(s){ if(!isFinite(s)) return '--:--'; s = Math.max(0, Math.floor(s)); var h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return (h ? (h+':'+String(m).padStart(2,'0')) : String(m).padStart(2,'0')) + ':' + String(x).padStart(2,'0'); }
   var ICON_VOL = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>';
@@ -906,6 +914,50 @@ PLAYER_JS = """
   btnBack.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.max(0, v.currentTime - 10); });
   btnFwd.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.min(v.duration || 0, v.currentTime + 10); });
   btnMute.addEventListener('click', function(e){ e.stopPropagation(); v.muted = !v.muted; syncMute(); });
+  // 投屏 (右下角小电视图标): 点了真投, 不是摆设.
+  // iPhone Safari 调系统 AirPlay 选单; Chrome/Edge/华为浏览器调浏览器原生远程播放 (Chromecast), 先拿签名链接再调选单.
+  // 只用标准网页接口, 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 都能用; 调不到系统投屏时给手机控制中心的步骤.
+  if(btnCast){
+    btnCast.addEventListener('click', function(e){
+      e.stopPropagation();
+      if(v.webkitShowPlaybackTargetPicker){ v.webkitShowPlaybackTargetPicker(); return; }
+      if(v.remote && v.remote.prompt){
+        var parts = window.location.pathname.split('/').filter(Boolean);
+        var prefix = parts.length ? '/' + parts[0] : '';
+        var vid = parts.length > 2 ? parts[2] : '';
+        if(!vid){ alert('投屏没打开：拿不到视频地址。'); return; }
+        var origSrc = v.src, t = v.currentTime, wasPaused = v.paused;
+        fetch(prefix + '/api/cast_url/' + vid, {credentials: 'same-origin'})
+          .then(function(r){ if(!r.ok) throw new Error('cast url'); return r.json(); })
+          .then(function(j){
+            if(!j || !j.url) throw new Error('cast url');
+            v.src = j.url;
+            v.load();
+            v.addEventListener('loadedmetadata', function h(){
+              v.removeEventListener('loadedmetadata', h);
+              v.currentTime = t;
+              if(!wasPaused) v.play();
+              v.remote.prompt().catch(function(){
+                v.src = origSrc; v.load();
+                v.addEventListener('loadedmetadata', function h2(){ v.removeEventListener('loadedmetadata', h2); v.currentTime = t; if(!wasPaused) v.play(); });
+              });
+            });
+          })
+          .catch(function(){ castHint(); });
+        return;
+      }
+      castHint();
+    });
+  }
+  function castHint(){
+    // 华为/鸿蒙手机: 网页调不到系统无线投屏 (没这个接口), 用手机控制中心里的无线投屏, 那个是真投.
+    // 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 都是这样: 下拉控制中心 → 无线投屏 → 选电视.
+    if(/HuaweiBrowser|HarmonyOS/i.test(navigator.userAgent)){
+      alert('华为/鸿蒙手机这样投：从屏幕顶部往下拉出控制中心 → 点“无线投屏”→ 选家里的电视。鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 都是这个步骤。先把视频全屏再投，电视上只显示视频。');
+    } else {
+      alert('用手机自带的投屏：iPhone 控制中心 → 屏幕镜像；华为/安卓下拉控制中心 → 无线投屏；Chrome 菜单 → 投放。先把视频全屏再投，电视上只显示视频。');
+    }
+  }
   seek.addEventListener('input', function(){ if(v.duration) v.currentTime = seek.value / 1000 * v.duration; });
   // 只有点播放钮才播/停; 点视频空白处是显示/隐藏全部按钮 (不播不停)
   var hideT = null, uiHidden = false;
@@ -983,7 +1035,7 @@ def play(vid):
         <button class="pbtn mute" id="btnMute" aria-label="静音"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg></button>
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒">↺10</button><button class="pplay" id="btnPlay" aria-label="播放">▶</button><button id="btnFwd" aria-label="前进10秒">10↻</button></div>
-        <div class="pbar"><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span></div></div>''' + PLAYER_JS
+        <div class="pbar"><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button></div></div>''' + PLAYER_JS
     body = f"""<a class="back" href="/">← 回列表</a>
     <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     {_media}
@@ -1011,6 +1063,44 @@ def stream(vid):
         mime = "image/jpeg"
     # send_file + conditional=True 让 Werkzeug 原生处理 Range (断点续播/拖进度条),
     # 流式读盘, 不把整段读进内存; 拖动时响应更快
+    return send_file(path, mimetype=mime, conditional=True)
+
+@app.route("/api/cast_url/<vid>")
+@login_required
+def api_cast_url(vid):
+    # 播放页投屏按钮用: 返回一个 10 分钟有效的签名链接, 电视/Chromecast 直接拉这个链接播, 不用登录.
+    v = find_video(vid)
+    if not v or not can_view(v):
+        abort(404)
+    exp = int(time.time()) + 600
+    sig = _cast_sig(vid, exp)
+    url = request.host_url.rstrip("/") + secret_prefix() + f"/cast/{vid}?exp={exp}&sig={sig}"
+    return jsonify({"url": url})
+
+@app.route("/cast/<vid>")
+def cast_stream(vid):
+    # 电视/Chromecast 拉视频用的签名链接, 不用登录; 签名不对或过期就 403.
+    v = find_video(vid)
+    if not v:
+        abort(404)
+    exp = request.args.get("exp", "")
+    sig = request.args.get("sig", "")
+    try:
+        exp_i = int(exp)
+    except Exception:
+        abort(403)
+    if exp_i < int(time.time()):
+        abort(403)
+    if not sig or sig != _cast_sig(vid, exp):
+        abort(403)
+    path = os.path.join(VIDEOS_DIR, v["filename"])
+    if not os.path.exists(path):
+        abort(404)
+    mime = "video/mp4"
+    if v["filename"].lower().endswith(".webm"):
+        mime = "video/webm"
+    elif v["filename"].lower().endswith(".mov"):
+        mime = "video/quicktime"
     return send_file(path, mimetype=mime, conditional=True)
 
 @app.route("/download/<vid>")
