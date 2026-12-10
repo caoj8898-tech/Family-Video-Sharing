@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.28 - 自拍视频家庭分享
+视频分享 v1.29 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.28"
+    return "v1.29"
 
 VERSION = _app_version()
 PORT = 8090
@@ -605,7 +605,7 @@ def notify_new_video(vid, title, members):
         threading.Thread(target=_push_to_member, args=(m, payload), daemon=True).start()
 
 def ex_badge(v):
-    # 仅对一个人可见, 且这个人已经被删了: 标上那人的名字 + 独享, 比如 爸爸独享.
+    # 仅对一个人可见, 且这个人已经被删了: 标上那人的名字 + 独享, 比如 张三独享.
     vt = v.get("visible_to") or []
     if len(vt) == 1 and vt[0] not in member_names():
         return f' <span class="tag ex">{vt[0]}独享</span>'
@@ -620,7 +620,7 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>{{ title }} - {{ site_name }}</title>
 <script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=6&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
-<link rel="stylesheet" href="/static/style.css"></head>
+<link rel="stylesheet" href="/static/style.css?v={{ version }}"></head>
 <body><header class="top"><button class="menu-btn" id="menuBtn" type="button" onclick="toggleMenu(event)" aria-label="菜单">☰</button><a class="brand" href="/">▶ {{ site_name }}</a><button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button>
 <nav class="navmenu" id="navMenu" style="display:none">{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}{% if is_login %}<a href="/logout">退出</a>{% endif %}</nav></header>
 <main class="wrap">{{ body|safe }}</main>
@@ -2323,7 +2323,7 @@ def admin_members():
     {'<p class="err">' + msg + '</p>' if msg else ''}
     {rows or '<div class="empty">还没加成员。在下面加第一个，加好后旧的家人密码就停用了，大家改用自己的名字密码登录。</div>'}
     <div class="card"><form method="post"><input type="hidden" name="action" value="add">
-    <label>名字<input name="name" placeholder="比如：爸爸" maxlength="20" required></label>
+    <label>名字<input name="name" placeholder="比如：张三" maxlength="20" required></label>
     <label>密码<input type="password" name="password" placeholder="至少4位" required></label>
     <button class="btn big">添加成员</button></form></div>"""
     return page("成员管理", body)
