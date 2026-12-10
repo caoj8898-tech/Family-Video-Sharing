@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.15.2 - 自拍视频家庭分享
+视频分享 v1.15.3 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.15.2"
+    return "v1.15.3"
 
 VERSION = _app_version()
 PORT = 8090
@@ -847,15 +847,23 @@ PLAYER_JS = """
   v.addEventListener('volumechange', syncMute);
   v.addEventListener('loadedmetadata', syncTime); v.addEventListener('timeupdate', syncTime);
   btnPlay.addEventListener('click', function(e){ e.stopPropagation(); if(v.paused) v.play(); else v.pause(); });
-  v.addEventListener('click', function(){ if(v.paused) v.play(); else v.pause(); });
   btnBack.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.max(0, v.currentTime - 10); });
   btnFwd.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.min(v.duration || 0, v.currentTime + 10); });
   btnMute.addEventListener('click', function(e){ e.stopPropagation(); v.muted = !v.muted; syncMute(); });
   seek.addEventListener('input', function(){ if(v.duration) v.currentTime = seek.value / 1000 * v.duration; });
-  var hideT = null;
-  function showUI(){ p.classList.remove('hide-ui'); clearTimeout(hideT); if(!v.paused) hideT = setTimeout(function(){ p.classList.add('hide-ui'); }, 3000); }
-  ['click','touchstart','mousemove'].forEach(function(ev){ p.addEventListener(ev, showUI); });
-  v.addEventListener('play', showUI); v.addEventListener('pause', function(){ clearTimeout(hideT); p.classList.remove('hide-ui'); });
+  // 只有点播放钮才播/停; 点视频空白处是显示/隐藏全部按钮 (不播不停)
+  var hideT = null, uiHidden = false;
+  function showUI(){ uiHidden = false; p.classList.remove('hide-ui'); clearTimeout(hideT); if(!v.paused) hideT = setTimeout(function(){ uiHidden = true; p.classList.add('hide-ui'); }, 3000); }
+  function toggleUI(){
+    if(uiHidden){ showUI(); }
+    else { uiHidden = true; clearTimeout(hideT); p.classList.add('hide-ui'); }
+  }
+  p.addEventListener('click', function(e){
+    // 点到按钮/进度条就让按钮自己处理; 点到视频画面或播放器空白处才切换按钮显示/隐藏
+    if(e.target === v || e.target === p){ toggleUI(); }
+  });
+  v.addEventListener('play', showUI);
+  v.addEventListener('pause', function(){ clearTimeout(hideT); uiHidden = false; p.classList.remove('hide-ui'); });
   // 全屏: iPhone/iPad 上原生全屏 (webkitEnterFullscreen) 会进系统播放器, 竖屏锁死不能横,
   // 所以 iOS 直接用 CSS 假全屏 + 旋转 90 度强制横屏满屏; 桌面/安卓用真全屏 + 锁横屏
   function isIOS(){ return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform && /iPad|iPhone|iPod/.test(navigator.platform)); }
