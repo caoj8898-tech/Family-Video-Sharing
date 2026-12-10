@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.26 - 自拍视频家庭分享
+视频分享 v1.27 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.26"
+    return "v1.27"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1169,6 +1169,53 @@ PLAYER_JS = """
   window.addEventListener('resize', function(){
     if(document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake')) applyRot();
   });
+  // 锁屏/通知栏媒体卡片 (Media Session): 熄屏后锁屏上显示视频名、缩略图、进度条,
+  // 播放/暂停和前后跳按钮都能用. 这张卡是 iOS 系统画的, App 能控制的就是这里的标题、封面和按钮动作.
+  // iOS: Safari 支持 Media Session, 用 Safari 播就能出这张卡; 主屏幕图标进来的独立容器
+  // 切后台就挂起, 锁屏上不会出现这张卡, 想后台听就用 Safari 打开. 这是 iOS 的限制, 代码改不了.
+  // 华为手机: 鸿蒙 4.3 的华为浏览器和以后的鸿蒙 NEXT (6/7) ArkWeb 都是 Chromium 内核,
+  // 都支持 Media Session, 后台播的时候通知栏里会出现媒体卡片, 标题、封面、播放/暂停、前后跳都能用;
+  // 不依赖 GMS, NEXT 上也没问题. 华为省电策略可能杀后台, 播一会停了就去电池设置里放行浏览器.
+  (function(){
+    if(!('mediaSession' in navigator)) return;
+    var h1 = document.querySelector('h1');
+    var vTitle = h1 ? h1.textContent.trim() : document.title;
+    var dt = document.title;
+    var artist = '视频分享';
+    if(dt.indexOf(' - ') >= 0) artist = dt.slice(dt.lastIndexOf(' - ') + 3).trim() || artist;
+    var tagEl = document.querySelector('.tag');
+    var album = tagEl ? tagEl.textContent.trim() : '';
+    var art = [];
+    if(v.poster){
+      art.push({src: v.poster, sizes: '512x512', type: 'image/jpeg'});
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({title: vTitle, artist: artist, album: album, artwork: art});
+    } catch(e){ /* 旧浏览器不支持 MediaMetadata */ }
+    function seekBy(d){ if(!v.duration) return; v.currentTime = Math.max(0, Math.min(v.duration, v.currentTime + d)); }
+    function setH(action, fn){
+      try { navigator.mediaSession.setActionHandler(action, fn); } catch(e){}
+    }
+    setH('play', function(){ v.play(); });
+    setH('pause', function(){ v.pause(); });
+    setH('previoustrack', function(){ seekBy(-10); });
+    setH('nexttrack', function(){ seekBy(10); });
+    setH('seekbackward', function(d){ seekBy(-((d && d.seekOffset) || 10)); });
+    setH('seekforward', function(d){ seekBy(((d && d.seekOffset) || 10)); });
+    setH('seekto', function(d){ if(d && isFinite(d.seekTime) && v.duration) v.currentTime = Math.max(0, Math.min(v.duration, d.seekTime)); });
+    // 锁屏进度条跟上: 有时长就报位置
+    function updPos(){
+      if(!('setPositionState' in navigator.mediaSession)) return;
+      if(!isFinite(v.duration) || !v.duration) return;
+      try {
+        navigator.mediaSession.setPositionState({duration: v.duration, playbackRate: v.playbackRate || 1, position: Math.max(0, Math.min(v.duration, v.currentTime))});
+      } catch(e){}
+    }
+    v.addEventListener('loadedmetadata', updPos);
+    v.addEventListener('timeupdate', updPos);
+    v.addEventListener('play', updPos);
+    v.addEventListener('pause', updPos);
+  })();
   // 观看日志: 成员看视频时, 每 10 秒往服务器报一次看到哪 + 这 10 秒实际播了多久;
   // 暂停、播完、切后台、关页面时再补报一次. 只记成员, 管理员不记 (服务器那边也拦一道).
   // played 只累计真正播的时间: 快进跳过的部分不算 (一次最多记 2 秒), 倒回去重看不扣.
