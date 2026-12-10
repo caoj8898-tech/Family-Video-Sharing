@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.15.1 - 自拍视频家庭分享
+视频分享 v1.15.2 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.15.1"
+    return "v1.15.2"
 
 VERSION = _app_version()
 PORT = 8090
@@ -838,8 +838,10 @@ PLAYER_JS = """
       btnFwd = document.getElementById('btnFwd'), seek = document.getElementById('seek'),
       tCur = document.getElementById('tCur'), tDur = document.getElementById('tDur');
   function fmt(s){ if(!isFinite(s)) return '--:--'; s = Math.max(0, Math.floor(s)); var h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return (h ? (h+':'+String(m).padStart(2,'0')) : String(m).padStart(2,'0')) + ':' + String(x).padStart(2,'0'); }
+  var ICON_VOL = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>';
+  var ICON_MUTE = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>';
   function syncPlay(){ btnPlay.textContent = v.paused ? '▶' : '⏸'; }
-  function syncMute(){ btnMute.textContent = v.muted ? '🔇' : '🔊'; }
+  function syncMute(){ btnMute.innerHTML = v.muted ? ICON_MUTE : ICON_VOL; }
   function syncTime(){ if(v.duration){ seek.value = Math.round(v.currentTime / v.duration * 1000); } tCur.textContent = fmt(v.currentTime); tDur.textContent = fmt(v.duration); }
   v.addEventListener('play', syncPlay); v.addEventListener('pause', syncPlay);
   v.addEventListener('volumechange', syncMute);
@@ -854,6 +856,9 @@ PLAYER_JS = """
   function showUI(){ p.classList.remove('hide-ui'); clearTimeout(hideT); if(!v.paused) hideT = setTimeout(function(){ p.classList.add('hide-ui'); }, 3000); }
   ['click','touchstart','mousemove'].forEach(function(ev){ p.addEventListener(ev, showUI); });
   v.addEventListener('play', showUI); v.addEventListener('pause', function(){ clearTimeout(hideT); p.classList.remove('hide-ui'); });
+  // 全屏: iPhone/iPad 上原生全屏 (webkitEnterFullscreen) 会进系统播放器, 竖屏锁死不能横,
+  // 所以 iOS 直接用 CSS 假全屏 + 旋转 90 度强制横屏满屏; 桌面/安卓用真全屏 + 锁横屏
+  function isIOS(){ return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform && /iPad|iPhone|iPod/.test(navigator.platform)); }
   function isPortrait(){ return window.innerHeight > window.innerWidth; }
   function applyRot(){
     if(isPortrait()) p.classList.add('fs-rot'); else p.classList.remove('fs-rot');
@@ -868,13 +873,16 @@ PLAYER_JS = """
     e.stopPropagation();
     var isFs = document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake');
     if(isFs){ exitFs(); return; }
+    if(isIOS()){
+      // iOS: 不进系统播放器, 直接 CSS 全屏 + 横屏
+      p.classList.add('fs-fake'); applyRot();
+      return;
+    }
     if(screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function(){});
     var req = p.requestFullscreen || p.webkitRequestFullscreen;
     if(req){
       var pr = req.call(p);
       if(pr && pr.catch) pr.catch(function(){ p.classList.add('fs-fake'); applyRot(); });
-    } else if(v.webkitEnterFullscreen) {
-      v.webkitEnterFullscreen();
     } else {
       p.classList.add('fs-fake'); applyRot();
     }
@@ -908,7 +916,7 @@ def play(vid):
     else:
         # 自定义播放器: 静音左上, 全屏右上 (和原来系统播放器对换); 全屏强制横屏
         _media = f'''<div class="player" id="player"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
-        <button class="pbtn mute" id="btnMute" aria-label="静音">🔊</button>
+        <button class="pbtn mute" id="btnMute" aria-label="静音"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg></button>
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒">↺10</button><button class="pplay" id="btnPlay" aria-label="播放">▶</button><button id="btnFwd" aria-label="前进10秒">10↻</button></div>
         <div class="pbar"><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span></div></div>''' + PLAYER_JS

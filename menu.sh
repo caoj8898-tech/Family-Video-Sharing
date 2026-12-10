@@ -127,15 +127,47 @@ do_upgrade() {
     rm -rf "$tmp"
 }
 
-# 一键加速未加速视频 (v1.15): 给已有 MP4 补 faststart (moov 移文件头), 不用重新传
+# 一键加速未加速视频 (v1.15.2): 给已有 MP4 补 faststart (moov 移文件头), 不用重新传
+# 检测用 MP4 box 解析 (按顶层 box 顺序看 moov 是否在 mdat 前面), 不用字符串搜索,
+# 避免 moov 字样出现在视频数据里造成误判 (之前传的视频被误判成已加速)
 do_faststart_all() {
     local dir="$APP_DIR/data/videos" n=0 fixed=0 already=0 fail=0 f
     [ -d "$dir" ] || { say "视频目录不存在"; return; }
     for f in "$dir"/*.mp4; do
         [ -e "$f" ] || continue
         n=$((n+1))
-        # moov 在前 64KB 且在 mdat 前面 = 已经加速; 否则要补
-        if python3 -c "import sys; d=open(sys.argv[1],'rb').read(65536); m=d.find(b'moov'); a=d.find(b'mdat'); sys.exit(0 if (0<=m and (a<0 or m<a)) else 1)" "$f" 2>/dev/null; then
+        if python3 - "$f" <<'PYEOF' 2>/dev/null
+import struct, sys
+path = sys.argv[1]
+try:
+    with open(path, "rb") as fp:
+        while True:
+            hdr = fp.read(8)
+            if len(hdr) < 8:
+                sys.exit(1)
+            size = struct.unpack(">I", hdr[0:4])[0]
+            typ = hdr[4:8]
+            if typ == b"moov":
+                sys.exit(0)
+            if typ == b"mdat":
+                sys.exit(1)
+            if size == 1:
+                ext = fp.read(8)
+                if len(ext) < 8:
+                    sys.exit(1)
+                size = struct.unpack(">Q", ext)[0]
+                hlen = 16
+            elif size == 0:
+                sys.exit(1)
+            else:
+                hlen = 8
+            if size < hlen:
+                sys.exit(1)
+            fp.seek(size - hlen, 1)
+except Exception:
+    sys.exit(1)
+PYEOF
+        then
             already=$((already+1))
         else
             if ffmpeg -y -v error -i "$f" -c copy -movflags +faststart "$f.faststart.mp4" 2>/dev/null && [ -s "$f.faststart.mp4" ]; then
