@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.17 - 自拍视频家庭分享
+视频分享 v1.17.1 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.17"
+    return "v1.17.1"
 
 VERSION = _app_version()
 PORT = 8090
@@ -553,16 +553,25 @@ syncBadge();
 
 # 成员首页的"新视频提醒"卡片: 只在成员首页显示. __PREFIX__ 由 home() 换成实际的 UUID 前缀.
 # 浏览器不支持 Push 就不显示卡片; 点开启会先要通知权限, 再订阅并把订阅发给服务器.
-PUSH_CARD_HTML = """<div class="card" id="pushCard" style="display:none"><b>新视频提醒</b>
+PUSH_CARD_HTML = """<div class="card" id="pushCard"><b>新视频提醒</b>
 <p class="muted small">管理员上传新视频后，你手机主屏幕图标右上角会出现数字（几个新视频没看就是几）。点下面开启，浏览器会问要不要允许通知；要 HTTPS 地址打开才有效。</p>
 <p><button class="btn" id="pushOnBtn" type="button">开启提醒</button> <button class="btn ghost" id="pushOffBtn" type="button" style="display:none">关闭提醒</button></p>
 <p class="muted small" id="pushState"></p></div>
 <script>(function(){
 var card=document.getElementById('pushCard');
 if(!card) return;
-if(!('serviceWorker' in navigator)||!('PushManager' in window)||!('Notification' in window)) return;
-card.style.display='';
 var state=document.getElementById('pushState'),on=document.getElementById('pushOnBtn'),off=document.getElementById('pushOffBtn');
+// 浏览器缺了推送要用的东西, 以前是直接把整张卡藏起来, 用户还以为没这个功能.
+// 现在卡片照样显示, 把缺什么、怎么办写清楚.
+var missing=[];
+if(!('serviceWorker' in navigator)) missing.push('Service Worker');
+if(!('PushManager' in window)) missing.push('推送');
+if(!('Notification' in window)) missing.push('通知');
+if(missing.length){
+  if(on) on.style.display='none';
+  if(state) state.textContent='这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里点开启提醒。';
+  return;
+}
 function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a;}
 function refresh(){navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';state.textContent='提醒已开启：上传新视频后图标上会出现数字。';}else{on.style.display='';off.style.display='none';state.textContent=(Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'';}}).catch(function(){});}
 on.onclick=function(){Notification.requestPermission().then(function(p){if(p!=='granted'){state.textContent='没允许通知，开不了提醒。';return;}return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){if(!d.publicKey){state.textContent='服务器还没生成推送密钥，稍后再试。';return;}return navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});}).then(function(){state.textContent='提醒已开启。';refresh();});});}).catch(function(e){state.textContent='开启失败：'+e;});};
