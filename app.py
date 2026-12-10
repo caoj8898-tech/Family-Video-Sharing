@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.17.1 - 自拍视频家庭分享
+视频分享 v1.17.2 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.17.1"
+    return "v1.17.2"
 
 VERSION = _app_version()
 PORT = 8090
@@ -572,10 +572,38 @@ if(missing.length){
   if(state) state.textContent='这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里点开启提醒。';
   return;
 }
+function say(t){if(state)state.textContent=t;}
 function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a;}
-function refresh(){navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';state.textContent='提醒已开启：上传新视频后图标上会出现数字。';}else{on.style.display='';off.style.display='none';state.textContent=(Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'';}}).catch(function(){});}
-on.onclick=function(){Notification.requestPermission().then(function(p){if(p!=='granted'){state.textContent='没允许通知，开不了提醒。';return;}return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){if(!d.publicKey){state.textContent='服务器还没生成推送密钥，稍后再试。';return;}return navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});}).then(function(){state.textContent='提醒已开启。';refresh();});});}).catch(function(e){state.textContent='开启失败：'+e;});};
-off.onclick=function(){navigator.serviceWorker.ready.then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){refresh();if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});}).catch(function(){});};
+function withTimeout(p,ms,msg){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error(msg));},ms);})]);}
+// 拿 Service Worker 注册: 有现成的就用, 没有就注册一个; 10 秒没结果就报错, 别静悄悄卡住.
+// 以前直接等 navigator.serviceWorker.ready, 注册失败时它永远不 resolve, 点了按钮就跟没点一样.
+function getReg(){
+  var p;
+  try{
+    p=Promise.resolve(navigator.serviceWorker.getRegistration()).then(function(reg){
+      if(reg) return reg;
+      return navigator.serviceWorker.register("__PREFIX__/sw.js");
+    }).then(function(){return navigator.serviceWorker.ready;});
+  }catch(e){p=Promise.reject(e);}
+  return withTimeout(p,10000,'等 Service Worker 超时');
+}
+function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';say('提醒已开启：上传新视频后图标上会出现数字。');}else{on.style.display='';off.style.display='none';say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'');}}).catch(function(){});}
+on.onclick=function(){
+  say('正在开启…');
+  if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来点开启提醒。');return;}
+  var p;
+  try{p=Notification.requestPermission();}catch(e){say('开启失败：'+e);return;}
+  Promise.resolve(p).then(function(perm){
+    if(perm!=='granted'){say('没允许通知，开不了提醒。');return;}
+    return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){
+      if(!d.publicKey){say('服务器还没生成推送密钥，稍后再试。');return;}
+      return getReg().then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){
+        return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});
+      }).then(function(){say('提醒已开启。');refresh();});
+    });
+  }).catch(function(e){say('开启失败：'+(e&&e.message?e.message:e)+'。试试刷新页面再点一次。');});
+};
+off.onclick=function(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){refresh();if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});}).catch(function(){say('关闭失败，刷新页面再试。');});};
 refresh();
 })();</script>"""
 
