@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.16 - 自拍视频家庭分享
+视频分享 v1.16.1 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
 """
 import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, request, session, redirect, url_for, send_file, send_from_directory, jsonify, render_template_string, abort
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.16"
+    return "v1.16.1"
 
 VERSION = _app_version()
 PORT = 8090
@@ -408,6 +408,9 @@ def _check_session():
         if p.startswith("/api/"):
             return jsonify({"ok": False, "error": "login"}), 401
         return redirect("/login?next=" + p)
+    # 登录一次管 180 天: 老的登录还是浏览器一关就掉, 这里顺手把它升成长期, 不用再登一次
+    if not session.permanent:
+        session.permanent = True
     return None
 
 def can_view(v):
@@ -618,6 +621,7 @@ def setup():
         else:
             cfg.update({"site_name": site, "admin_hash": sha(adm), "path_uuid": pu, "setup_done": True})
             save_config(cfg)
+            session.permanent = True
             session["role"] = "admin"
             return redirect("/" + pu + "/")
     body = f"""
@@ -646,6 +650,7 @@ def login():
         nxt = request.form.get("next") or request.args.get("next") or "/"
         if kind == "admin":
             if h == cfg.get("admin_hash"):
+                session.permanent = True
                 session["role"] = "admin"
                 session["tok"] = _tok("admin", cfg.get("admin_hash", ""))
                 return redirect(nxt)
@@ -654,6 +659,7 @@ def login():
             name = request.form.get("member", "")
             m = next((x for x in members if x.get("name") == name), None)
             if m and h == m.get("pass_hash"):
+                session.permanent = True
                 session["role"] = "member"
                 session["user"] = name
                 session["tok"] = _tok(name, m.get("pass_hash", ""))
@@ -1895,4 +1901,5 @@ if __name__ == "__main__":
         cfg["secret"] = app.secret_key
         save_config(cfg)
     app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=180)
     app.run(host="0.0.0.0", port=int(cfg.get("port", PORT)), threaded=True)
