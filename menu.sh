@@ -127,6 +127,30 @@ do_upgrade() {
     rm -rf "$tmp"
 }
 
+# 一键加速未加速视频 (v1.15): 给已有 MP4 补 faststart (moov 移文件头), 不用重新传
+do_faststart_all() {
+    local dir="$APP_DIR/data/videos" n=0 fixed=0 already=0 fail=0 f
+    [ -d "$dir" ] || { say "视频目录不存在"; return; }
+    for f in "$dir"/*.mp4; do
+        [ -e "$f" ] || continue
+        n=$((n+1))
+        # moov 在前 64KB 且在 mdat 前面 = 已经加速; 否则要补
+        if python3 -c "import sys; d=open(sys.argv[1],'rb').read(65536); m=d.find(b'moov'); a=d.find(b'mdat'); sys.exit(0 if (0<=m and (a<0 or m<a)) else 1)" "$f" 2>/dev/null; then
+            already=$((already+1))
+        else
+            if ffmpeg -y -v error -i "$f" -c copy -movflags +faststart "$f.faststart.mp4" 2>/dev/null && [ -s "$f.faststart.mp4" ]; then
+                mv -f "$f.faststart.mp4" "$f"
+                fixed=$((fixed+1))
+            else
+                rm -f "$f.faststart.mp4"
+                fail=$((fail+1))
+                say "加速失败: $(basename "$f")"
+            fi
+        fi
+    done
+    say "共 $n 个 MP4: 已加速 $already 个, 本次加速 $fixed 个, 失败 $fail 个"
+}
+
 do_uninstall() {
     need_root || return
     local c kv ks
@@ -327,8 +351,9 @@ while true; do
     say "5) 查看登录地址"
     say "6) 隧道管理"
     say "7) 一键卸载"
+    say "8) 一键加速未加速视频"
     say "0) 退出"
-    read -p "${Y}选一个 [0-7]: ${N}" n
+    read -p "${Y}选一个 [0-8]: ${N}" n
     case "$n" in
         1) do_status ;;
         2) need_root && { systemctl restart "$SERVICE"; sleep 2; do_status; } ;;
@@ -337,6 +362,7 @@ while true; do
         5) do_login ;;
         6) tunnel_menu ;;
         7) do_uninstall; exit 0 ;;
+        8) do_faststart_all ;;
         0) exit 0 ;;
         *) say "没有这个选项" ;;
     esac

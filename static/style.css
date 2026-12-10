@@ -42,6 +42,29 @@ html[data-theme="light"] .tag.ex{background:#fee2e2;color:#b91c1c}
 .vcard img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#000}
 .vinfo{padding:10px}.vinfo b{display:block;font-size:14px;margin-bottom:4px}.vinfo span{font-size:12px;color:var(--muted)}
 video{width:100%;border-radius:10px;background:#000;max-height:60vh}
+/* 自定义播放器: 静音左上, 全屏右上; 全屏强制横屏 */
+.player{position:relative;width:100%;border-radius:10px;overflow:hidden;background:#000;aspect-ratio:16/9}
+.player video{width:100%;height:100%;object-fit:contain;display:block;border-radius:0;max-height:none}
+.player .pbtn{position:absolute;z-index:3;width:44px;height:44px;border:0;border-radius:50%;background:rgba(0,0,0,.45);color:#fff;font-size:20px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}
+.player .pbtn.mute{top:10px;left:10px}
+.player .pbtn.fs{top:10px;right:10px}
+.player .pcenter{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:26px;z-index:2;pointer-events:none}
+.player .pcenter button{pointer-events:auto;width:56px;height:56px;border:0;border-radius:50%;background:rgba(0,0,0,.55);color:#fff;font-size:20px;line-height:1;cursor:pointer;padding:0}
+.player .pcenter .pplay{width:74px;height:74px;font-size:30px}
+.player .pbar{position:absolute;left:0;right:0;bottom:0;z-index:3;display:flex;align-items:center;gap:10px;padding:10px 12px;background:linear-gradient(transparent,rgba(0,0,0,.65));color:#fff;font-size:13px}
+.player .pbar input[type=range]{flex:1;accent-color:#2563eb;min-width:0}
+.player .pbar .ptime{white-space:nowrap;font-variant-numeric:tabular-nums}
+.player.hide-ui .pbtn,.player.hide-ui .pcenter,.player.hide-ui .pbar{opacity:0;pointer-events:none}
+.player .pbtn,.player .pcenter,.player .pbar{transition:opacity .3s}
+/* 全屏: 占满屏幕; 竖屏手机上把播放器旋转 90 度, 强制当横屏用 (方向锁开了也能横) */
+.player:fullscreen{aspect-ratio:auto;width:100%;height:100%;border-radius:0}
+.player:fullscreen video{width:100%;height:100%}
+.player.fs-rot{width:100vh;height:100vw;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) rotate(90deg);border-radius:0;z-index:9999}
+.player.fs-rot video{width:100%;height:100%}
+/* 不支持全屏 API 的浏览器: 纯 CSS 假全屏 (同样强制横屏) */
+.player.fs-fake{position:fixed;inset:0;width:100%;height:100%;border-radius:0;z-index:9999;aspect-ratio:auto}
+.player.fs-fake.fs-rot{width:100vh;height:100vw;top:50%;left:50%;transform:translate(-50%,-50%) rotate(90deg)}
+.player.fs-fake video{width:100%;height:100%}
 .back{display:inline-block;margin-bottom:12px}
 .empty{background:var(--surface);border:1px dashed var(--border);border-radius:12px;padding:28px;text-align:center;color:var(--muted)}
 .stat{display:flex;gap:14px;flex-wrap:wrap;background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px 14px;margin-bottom:16px;font-size:14px}

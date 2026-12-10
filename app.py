@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.14.1 - 自拍视频家庭分享
+视频分享 v1.15 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.14.1"
+    return "v1.15"
 
 VERSION = _app_version()
 PORT = 8090
@@ -826,6 +826,73 @@ def find_video(vid):
             return v
     return None
 
+# 自定义播放器 JS (普通字符串, 不是 f-string, 花括号不用转义):
+# 静音左上 / 全屏右上; 全屏尽量锁横屏, 竖屏手机上把播放器旋转 90 度强制当横屏
+PLAYER_JS = """
+<script>
+(function(){
+  var v = document.getElementById('pv'), p = document.getElementById('player');
+  if(!v || !p) return;
+  var btnPlay = document.getElementById('btnPlay'), btnMute = document.getElementById('btnMute'),
+      btnFs = document.getElementById('btnFs'), btnBack = document.getElementById('btnBack'),
+      btnFwd = document.getElementById('btnFwd'), seek = document.getElementById('seek'),
+      tCur = document.getElementById('tCur'), tDur = document.getElementById('tDur');
+  function fmt(s){ if(!isFinite(s)) return '--:--'; s = Math.max(0, Math.floor(s)); var h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return (h ? (h+':'+String(m).padStart(2,'0')) : String(m).padStart(2,'0')) + ':' + String(x).padStart(2,'0'); }
+  function syncPlay(){ btnPlay.textContent = v.paused ? '▶' : '⏸'; }
+  function syncMute(){ btnMute.textContent = v.muted ? '🔇' : '🔊'; }
+  function syncTime(){ if(v.duration){ seek.value = Math.round(v.currentTime / v.duration * 1000); } tCur.textContent = fmt(v.currentTime); tDur.textContent = fmt(v.duration); }
+  v.addEventListener('play', syncPlay); v.addEventListener('pause', syncPlay);
+  v.addEventListener('volumechange', syncMute);
+  v.addEventListener('loadedmetadata', syncTime); v.addEventListener('timeupdate', syncTime);
+  btnPlay.addEventListener('click', function(e){ e.stopPropagation(); if(v.paused) v.play(); else v.pause(); });
+  v.addEventListener('click', function(){ if(v.paused) v.play(); else v.pause(); });
+  btnBack.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.max(0, v.currentTime - 10); });
+  btnFwd.addEventListener('click', function(e){ e.stopPropagation(); v.currentTime = Math.min(v.duration || 0, v.currentTime + 10); });
+  btnMute.addEventListener('click', function(e){ e.stopPropagation(); v.muted = !v.muted; syncMute(); });
+  seek.addEventListener('input', function(){ if(v.duration) v.currentTime = seek.value / 1000 * v.duration; });
+  var hideT = null;
+  function showUI(){ p.classList.remove('hide-ui'); clearTimeout(hideT); if(!v.paused) hideT = setTimeout(function(){ p.classList.add('hide-ui'); }, 3000); }
+  ['click','touchstart','mousemove'].forEach(function(ev){ p.addEventListener(ev, showUI); });
+  v.addEventListener('play', showUI); v.addEventListener('pause', function(){ clearTimeout(hideT); p.classList.remove('hide-ui'); });
+  function isPortrait(){ return window.innerHeight > window.innerWidth; }
+  function applyRot(){
+    if(isPortrait()) p.classList.add('fs-rot'); else p.classList.remove('fs-rot');
+  }
+  function exitFs(){
+    if(document.exitFullscreen) document.exitFullscreen();
+    if(document.webkitExitFullscreen) document.webkitExitFullscreen();
+    p.classList.remove('fs-fake','fs-rot');
+    if(screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+  }
+  btnFs.addEventListener('click', function(e){
+    e.stopPropagation();
+    var isFs = document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake');
+    if(isFs){ exitFs(); return; }
+    if(screen.orientation && screen.orientation.lock) screen.orientation.lock('landscape').catch(function(){});
+    var req = p.requestFullscreen || p.webkitRequestFullscreen;
+    if(req){
+      var pr = req.call(p);
+      if(pr && pr.catch) pr.catch(function(){ p.classList.add('fs-fake'); applyRot(); });
+    } else if(v.webkitEnterFullscreen) {
+      v.webkitEnterFullscreen();
+    } else {
+      p.classList.add('fs-fake'); applyRot();
+    }
+  });
+  function onFsChange(){
+    var isFs = document.fullscreenElement === p || document.webkitFullscreenElement === p;
+    if(isFs) applyRot(); else p.classList.remove('fs-rot');
+    if(!isFs && screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+  }
+  document.addEventListener('fullscreenchange', onFsChange);
+  document.addEventListener('webkitfullscreenchange', onFsChange);
+  window.addEventListener('resize', function(){
+    if(document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake')) applyRot();
+  });
+  syncPlay(); syncMute(); syncTime();
+})();
+</script>"""
+
 @app.route("/play/<vid>")
 @login_required
 def play(vid):
@@ -839,7 +906,12 @@ def play(vid):
     if v.get("kind") == "photo":
         _media = f'<img src="/stream/{vid}" style="width:100%;border-radius:12px" alt="{v["title"]}">'
     else:
-        _media = f'<video controls playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>'
+        # 自定义播放器: 静音左上, 全屏右上 (和原来系统播放器对换); 全屏强制横屏
+        _media = f'''<div class="player" id="player"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
+        <button class="pbtn mute" id="btnMute" aria-label="静音">🔊</button>
+        <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
+        <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒">↺10</button><button class="pplay" id="btnPlay" aria-label="播放">▶</button><button id="btnFwd" aria-label="前进10秒">10↻</button></div>
+        <div class="pbar"><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span></div></div>''' + PLAYER_JS
     body = f"""<a class="back" href="/">← 回列表</a>
     <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     {_media}
@@ -858,7 +930,6 @@ def stream(vid):
     if not os.path.exists(path):
         abort(404)
     size = os.path.getsize(path)
-    range_h = request.headers.get("Range")
     mime = "video/mp4"
     if v["filename"].lower().endswith(".webm"):
         mime = "video/webm"
@@ -866,21 +937,8 @@ def stream(vid):
         mime = "video/quicktime"
     elif v["filename"].lower().endswith((".jpg", ".jpeg")):
         mime = "image/jpeg"
-    if range_h:
-        m = re.match(r"bytes=(\d*)-(\d*)", range_h)
-        if m:
-            start = int(m.group(1) or 0)
-            end = int(m.group(2) or size - 1)
-            end = min(end, size - 1)
-            length = end - start + 1
-            with open(path, "rb") as f:
-                f.seek(start)
-                data = f.read(length)
-            resp = app.response_class(io.BytesIO(data), status=206, mimetype=mime, direct_passthrough=True)
-            resp.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-            resp.headers["Accept-Ranges"] = "bytes"
-            resp.headers["Content-Length"] = str(length)
-            return resp
+    # send_file + conditional=True 让 Werkzeug 原生处理 Range (断点续播/拖进度条),
+    # 流式读盘, 不把整段读进内存; 拖动时响应更快
     return send_file(path, mimetype=mime, conditional=True)
 
 @app.route("/download/<vid>")
@@ -929,59 +987,80 @@ def upload():
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
     body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 自动做 faststart（在线播秒开）；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
-    <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" required></label>
-    <label>标题（不填就用文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
+    <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件（可一次选多个，批量传）<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" multiple required></label>
+    <label>标题（只传一个文件时用，不填就用文件名；传多个时每个文件都用自己的文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
     <label>分类标签 <span class="muted small">输入已有的标签名，或写个新名字就新建一个；不填就归到大类</span><input name="tag" id="uptag" list="taglist" placeholder="不填就归到大类"><datalist id="taglist">{tag_opts}</datalist></label>
     {vis_html}
     <button class="btn big" id="upbtn">开始上传</button></form>
     <div id="upprog" style="display:none;margin-top:12px"><div style="height:10px;background:#223;border-radius:5px;overflow:hidden"><div id="upbar" style="height:100%;width:0%;background:#2f7df6"></div></div><p class="muted small" id="uptext">准备上传…</p></div>
-    <p class="muted small">大文件分片传，上传时别关页面；传完自动跳到播放页。</p></div>
+    <p class="muted small">大文件分片传，上传时别关页面；传完自动跳到播放页（传多个就跳回首页）。</p></div>
     <script>
     (function(){{
       var form = document.getElementById('upform');
       if(!form || !window.fetch || !window.FormData) return;
       form.addEventListener('submit', function(ev){{
-        var file = document.getElementById('upfile').files[0];
-        if(!file) return;
+        var files = document.getElementById('upfile').files;
+        if(!files || !files.length) return;
         ev.preventDefault();
         var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
             bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
         btn.disabled = true; prog.style.display = 'block';
         var prefix = location.pathname.replace(/\\/+$/, '').replace(/\\/upload$/, '');
         var CHUNK = 5*1024*1024;
-        var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
-        var total = Math.max(1, Math.ceil(file.size / CHUNK));
-        function setProg(i){{
-          var pct = Math.round(i/total*100);
-          bar.style.width = pct + '%';
-          txt.textContent = '上传中 ' + pct + '% (' + i + '/' + total + ' 片，' + (file.size/1048576).toFixed(1) + ' MB)';
+        var tag = document.getElementById('uptag').value;
+        var vis = [];
+        document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ vis.push(c.value); }});
+        var titleOne = document.getElementById('uptitle').value;
+        var done = 0, failed = 0, firstUrl = null;
+        function uploadOne(file, idx, totalFiles){{
+          var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
+          var total = Math.max(1, Math.ceil(file.size / CHUNK));
+          function setProg(i){{
+            var pct = Math.round(i/total*100);
+            bar.style.width = pct + '%';
+            txt.textContent = '正在传第 ' + (idx+1) + '/' + totalFiles + ' 个：' + file.name + ' ' + pct + '% (' + i + '/' + total + ' 片)';
+          }}
+          setProg(0);
+          var chain = Promise.resolve();
+          for(var i=0;i<total;i++){{
+            (function(i){{
+              chain = chain.then(function(){{
+                var fd = new FormData();
+                fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
+                fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
+                return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
+                  if(!r.ok) throw new Error(file.name + ' 第 ' + (i+1) + ' 片传失败 (HTTP ' + r.status + ')');
+                  return r.json();
+                }}).then(function(){{ setProg(i+1); }});
+              }});
+            }})(i);
+          }}
+          return chain.then(function(){{
+            txt.textContent = '正在拼 ' + file.name + '…';
+            var fd = new FormData();
+            fd.append('uid', uid); fd.append('filename', file.name);
+            fd.append('title', (totalFiles === 1) ? titleOne : '');
+            fd.append('tag', tag);
+            vis.forEach(function(v){{ fd.append('vis', v); }});
+            return fetch(prefix + '/upload/complete', {{method:'POST', body:fd}});
+          }}).then(function(r){{ return r.json().then(function(j){{ return {{r:r, j:j}}; }}); }}).then(function(o){{
+            if(o.j && o.j.ok){{ done++; if(!firstUrl) firstUrl = o.j.url; }}
+            else {{ failed++; txt.textContent = file.name + ' 失败：' + ((o.j && o.j.error) || ('HTTP ' + o.r.status)); }}
+          }});
         }}
-        setProg(0);
-        var chain = Promise.resolve();
-        for(var i=0;i<total;i++){{
-          (function(i){{
-            chain = chain.then(function(){{
-              var fd = new FormData();
-              fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
-              fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
-              return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
-                if(!r.ok) throw new Error('第 ' + (i+1) + ' 片传失败 (HTTP ' + r.status + ')');
-                return r.json();
-              }}).then(function(){{ setProg(i+1); }});
-            }});
-          }})(i);
+        var seq = Promise.resolve();
+        for(var f=0; f<files.length; f++){{
+          (function(f){{ seq = seq.then(function(){{ return uploadOne(files[f], f, files.length); }}); }})(f);
         }}
-        chain.then(function(){{
-          txt.textContent = '快传完了，正在拼起来…';
-          var fd = new FormData();
-          fd.append('uid', uid); fd.append('filename', file.name);
-          fd.append('title', document.getElementById('uptitle').value);
-          fd.append('tag', document.getElementById('uptag').value);
-          document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ fd.append('vis', c.value); }});
-          return fetch(prefix + '/upload/complete', {{method:'POST', body:fd}});
-        }}).then(function(r){{ return r.json().then(function(j){{ return {{r:r, j:j}}; }}); }}).then(function(o){{
-          if(o.j && o.j.ok){{ location.href = o.j.url; }}
-          else {{ txt.textContent = '上传失败：' + ((o.j && o.j.error) || ('HTTP ' + o.r.status)) + '，请重试。'; btn.disabled = false; }}
+        seq.then(function(){{
+          if(failed === 0){{
+            if(files.length === 1 && firstUrl){{ location.href = firstUrl; }}
+            else {{ txt.textContent = '全部传完：' + done + ' 个成功。正在回首页…'; setTimeout(function(){{ location.href = prefix + '/'; }}, 800); }}
+          }} else {{
+            txt.textContent = '传完：' + done + ' 个成功，' + failed + ' 个失败（失败的可以重新选再传）。';
+            btn.disabled = false;
+            if(done > 0) setTimeout(function(){{ location.href = prefix + '/'; }}, 2000);
+          }}
         }}).catch(function(e){{
           txt.textContent = '上传失败：' + e.message + '，请重试（网络断了可以重新点开始上传）。'; btn.disabled = false;
         }});
