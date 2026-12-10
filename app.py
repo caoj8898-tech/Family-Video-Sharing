@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.22 - 自拍视频家庭分享
+视频分享 v1.23 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.22"
+    return "v1.23"
 
 VERSION = _app_version()
 PORT = 8090
@@ -906,12 +906,15 @@ PLAYER_JS = """
   var btnPlay = document.getElementById('btnPlay'), btnMute = document.getElementById('btnMute'),
       btnFs = document.getElementById('btnFs'), btnBack = document.getElementById('btnBack'),
       btnFwd = document.getElementById('btnFwd'), btnCast = document.getElementById('btnCast'),
+      btnPip = document.getElementById('btnPip'),
       seek = document.getElementById('seek'),
       tCur = document.getElementById('tCur'), tDur = document.getElementById('tDur');
   function fmt(s){ if(!isFinite(s)) return '--:--'; s = Math.max(0, Math.floor(s)); var h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return (h ? (h+':'+String(m).padStart(2,'0')) : String(m).padStart(2,'0')) + ':' + String(x).padStart(2,'0'); }
   var ICON_VOL = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg>';
   var ICON_MUTE = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>';
-  function syncPlay(){ btnPlay.textContent = v.paused ? '▶' : '⏸'; }
+  var ICON_PLAY = '<svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg>';
+  var ICON_PAUSE = '<svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
+  function syncPlay(){ btnPlay.innerHTML = v.paused ? ICON_PLAY : ICON_PAUSE; }
   function syncMute(){ btnMute.innerHTML = v.muted ? ICON_MUTE : ICON_VOL; }
   function syncTime(){ if(v.duration){ seek.value = Math.round(v.currentTime / v.duration * 1000); } tCur.textContent = fmt(v.currentTime); tDur.textContent = fmt(v.duration); }
   v.addEventListener('play', syncPlay); v.addEventListener('pause', syncPlay);
@@ -964,6 +967,26 @@ PLAYER_JS = """
     } else {
       alert('用手机自带的投屏：iPhone 控制中心 → 屏幕镜像；华为/安卓下拉控制中心 → 无线投屏；Chrome 菜单 → 投放。先把视频全屏再投，电视上只显示视频。');
     }
+  }
+  // 画中画 (底部右端): 标准网页接口, iPhone Safari / Chrome / 安卓 / 华为浏览器都能调;
+  // 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 浏览器也是 Chromium 内核, 理论上也能用. 不支持就提示一句.
+  if(btnPip){
+    btnPip.addEventListener('click', function(e){
+      e.stopPropagation();
+      if(document.pictureInPictureElement){
+        document.exitPictureInPicture().catch(function(){});
+        return;
+      }
+      if(v.requestPictureInPicture){
+        v.requestPictureInPicture().catch(function(){ alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。'); });
+        return;
+      }
+      if(v.webkitSetPresentationMode){
+        try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err){ alert('这个浏览器不支持画中画。'); }
+        return;
+      }
+      alert('这个浏览器不支持画中画。');
+    });
   }
   seek.addEventListener('input', function(){ if(v.duration) v.currentTime = seek.value / 1000 * v.duration; });
   // 只有点播放钮才播/停; 点视频空白处是显示/隐藏全部按钮 (不播不停)
@@ -1041,8 +1064,8 @@ def play(vid):
         _media = f'''<div class="player" id="player"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
         <button class="pbtn mute" id="btnMute" aria-label="静音"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg></button>
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
-        <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒">↺10</button><button class="pplay" id="btnPlay" aria-label="播放">▶</button><button id="btnFwd" aria-label="前进10秒">10↻</button></div>
-        <div class="pbar"><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button></div></div>''' + PLAYER_JS
+        <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 1-7 4.6" stroke-linecap="round"/><path d="M4.5 3.5v5h5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button><button class="pplay" id="btnPlay" aria-label="播放"><svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></button><button id="btnFwd" aria-label="前进10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 0 7 4.6" stroke-linecap="round"/><path d="M19.5 3.5v5h-5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button></div>
+        <div class="pbar"><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnPip" aria-label="画中画"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg></button></div></div>''' + PLAYER_JS
     body = f"""<a class="back" href="/">← 回列表</a>
     <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> <span class="tag">{vis_label(v)}</span>{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
     {_media}
