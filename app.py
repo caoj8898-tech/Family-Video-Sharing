@@ -1801,9 +1801,9 @@ def admin_home():
     <div class="menu">
     <a class="mitem" href="/upload"><b>上传视频</b><span>把新拍的视频传上来</span></a>
     <a class="mitem" href="/admin/videos"><b>视频管理</b><span>改名、删除视频、改谁能看</span></a>
+    <a class="mitem" href="/admin/visibility"><b>成员可见</b><span>看每个人能看哪些视频，随时调整</span></a>
     <a class="mitem" href="/admin/tags"><b>标签管理</b><span>自己建标签，没填标签的视频都归到大类</span></a>
     <a class="mitem" href="/admin/members"><b>成员管理</b><span>给家里人建名字和密码；删人、改密码后那人立刻进不来</span></a>
-    <a class="mitem" href="/admin/visibility"><b>成员可见</b><span>看每个人能看哪些视频，随时调整</span></a>
     <a class="mitem" href="/admin/watchlog"><b>观看日志</b><span>看每个人看了哪些视频、看到哪里、有没有看完</span></a>
     <a class="mitem" href="/admin/backup"><b>备份数据</b><span>下载到手机/电脑，或存在服务器指定目录</span></a>
     <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改管理密码、改域名端口、开关下载</span></a>
