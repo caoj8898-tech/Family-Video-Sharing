@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.16.1 - 自拍视频家庭分享
+视频分享 v1.17 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.16.1"
+    return "v1.17"
 
 VERSION = _app_version()
 PORT = 8090
@@ -870,9 +870,9 @@ PLAYER_JS = """
   });
   v.addEventListener('play', showUI);
   v.addEventListener('pause', function(){ clearTimeout(hideT); uiHidden = false; p.classList.remove('hide-ui'); });
-  // 全屏: iPhone/iPad 上原生全屏 (webkitEnterFullscreen) 会进系统播放器, 竖屏锁死不能横,
-  // 所以 iOS 直接用 CSS 假全屏 + 旋转 90 度强制横屏满屏; 桌面/安卓用真全屏 + 锁横屏
-  function isIOS(){ return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform && /iPad|iPhone|iPod/.test(navigator.platform)); }
+  // 全屏: 手机上原生全屏 API 经常没反应 (iPhone 进系统播放器竖屏锁死、华为/鸿蒙上点了没动静),
+  // 所以手机/平板一律直接用 CSS 假全屏 + 旋转 90 度强制横屏满屏; 只有桌面才用真全屏 + 锁横屏
+  function isMobile(){ return /Mobi|Android|iPhone|iPad|iPod|HarmonyOS/i.test(navigator.userAgent); }
   function isPortrait(){ return window.innerHeight > window.innerWidth; }
   function applyRot(){
     if(isPortrait()) p.classList.add('fs-rot'); else p.classList.remove('fs-rot');
@@ -887,8 +887,8 @@ PLAYER_JS = """
     e.stopPropagation();
     var isFs = document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake');
     if(isFs){ exitFs(); return; }
-    if(isIOS()){
-      // iOS: 不进系统播放器, 直接 CSS 全屏 + 横屏
+    if(isMobile()){
+      // 手机/平板: 不走系统全屏 API, 直接 CSS 全屏 + 横屏
       p.classList.add('fs-fake'); applyRot();
       return;
     }
