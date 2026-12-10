@@ -346,23 +346,23 @@ while true; do
     say "== 视频分享 $(cur_ver) =="
     say "1) 查看状态"
     say "2) 重启服务"
-    say "3) 升级到最新版"
-    say "4) 备份数据"
-    say "5) 查看登录地址"
-    say "6) 隧道管理"
-    say "7) 一键卸载"
-    say "8) 一键加速未加速视频"
+    say "3) 一键加速未加速视频"
+    say "4) 查看登录地址"
+    say "5) 隧道管理"
+    say "6) 备份数据"
+    say "7) 升级到最新版"
+    say "8) 一键卸载"
     say "0) 退出"
     read -p "${Y}选一个 [0-8]: ${N}" n
     case "$n" in
         1) do_status ;;
         2) need_root && { systemctl restart "$SERVICE"; sleep 2; do_status; } ;;
-        3) do_upgrade ;;
-        4) do_backup ;;
-        5) do_login ;;
-        6) tunnel_menu ;;
-        7) do_uninstall; exit 0 ;;
-        8) do_faststart_all ;;
+        3) do_faststart_all ;;
+        4) do_login ;;
+        5) tunnel_menu ;;
+        6) do_backup ;;
+        7) do_upgrade ;;
+        8) do_uninstall; exit 0 ;;
         0) exit 0 ;;
         *) say "没有这个选项" ;;
     esac
