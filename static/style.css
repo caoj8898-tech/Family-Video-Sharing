@@ -102,7 +102,7 @@ code{background:var(--surface2);padding:2px 6px;border-radius:6px}
 @media(max-width:640px){.vrow{flex-direction:column}.vrow img{width:100%}.inline input{width:100%}.inline input[type=checkbox]{width:auto}}
 
 /* 定时关闭 v1.28: 苹果拨动开关 + 底部卡片 + 滚轮 (iOS 风格, 亮/暗主题都适配) */
-.timer-btn{display:inline-flex;align-items:center;gap:10px;background:#2563eb;color:#fff;border-radius:10px;padding:6px 16px;font-size:15px;font-weight:600;white-space:nowrap}
+.timer-btn{display:inline-flex;align-items:center;gap:10px;background:#2563eb;color:#fff;border-radius:10px;padding:6px 16px;font-size:15px;font-weight:600;white-space:nowrap;cursor:pointer}
 #timerLabel{font-size:15px;color:#fff;white-space:nowrap;cursor:pointer}
 .tswitch{width:51px;height:31px;min-width:51px;border-radius:16px;background:#3a3a3c;position:relative;transition:background .2s;touch-action:none;cursor:pointer}
 .tswitch.on{background:#30d158}

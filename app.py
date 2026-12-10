@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.30 - 自拍视频家庭分享
+视频分享 v1.31 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.30"
+    return "v1.31"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1391,9 +1391,11 @@ PLAYER_JS = """
       if(endTime){ stopTimer(false); }
       else { startTimer(lastMin()); }
     }
-    // 点倒计时数字 (已定时时) 打开卡片改时长
-    label.addEventListener('click', function(){
+    // 点倒计时数字 (已定时时) 打开卡片改时长; 点按钮其他地方 (未定时时) 直接开始
+    ctl.addEventListener('click', function(e){
+      if(e.target.closest && e.target.closest('#tswitch')) return; // 点开关的走开关自己的拖/点逻辑
       if(endTime) openSheet();
+      else startTimer(lastMin());
     });
     function openSheet(){
       markSheet(curMin);
@@ -1507,7 +1509,7 @@ def play(vid):
         <button class="pbtn mute" id="btnMute" aria-label="静音"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg></button>
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 1-7 4.6" stroke-linecap="round"/><path d="M4.5 3.5v5h5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button><button class="pplay" id="btnPlay" aria-label="播放"><svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></button><button id="btnFwd" aria-label="前进10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 0 7 4.6" stroke-linecap="round"/><path d="M19.5 3.5v5h-5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button></div>
-        <div class="pbar"><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnPip" aria-label="画中画"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg></button></div></div>''' + PLAYER_JS
+        <div class="pbar"><button class="pcast" id="btnCast" aria-label="投屏"><svg viewBox="0 0 24 24" width="20" height="20" fill="#fff"><path d="M21 3H3c-1.1 0-2 .9-2 2v3h2V5h18v14h-7v2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM1 18v3h3c0-1.66-1.34-3-3-3zm0-4v2c2.76 0 5 2.24 5 5h2c0-3.87-3.13-7-7-7zm0-4v2c4.97 0 9 4.03 9 9h2c0-6.08-4.92-11-11-11z"/></svg></button><span class="ptime" id="tCur">00:00</span><input type="range" id="seek" min="0" max="1000" value="0" step="1" aria-label="进度"><span class="ptime" id="tDur">--:--</span><button class="pcast" id="btnPip" aria-label="画中画"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#fff" stroke-width="2"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="#fff" stroke="none"/></svg></button></div></div>'''
         # 定时关闭 (v1.28): 苹果拨动开关 + 底部卡片 + 滚轮; 所有人都能用 (管理员和家里人同一个播放页)
         timer_ctl = '''<div class="timer-btn" id="timerCtl"><span id="timerLabel">⏱ 定时关闭</span><div class="tswitch" id="tswitch"><div class="tknob" id="tknob"></div></div></div>'''
         timer_sheet = '''<div class="tsheet-mask" id="tsheetMask" style="display:none"></div>
@@ -1538,7 +1540,7 @@ def play(vid):
     {timer_ctl}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
     <p class="muted small">在线播是边下边播，拖进度条不用等下完；保存到本地后，没网也能看。</p></div>
-    {timer_sheet}"""
+    {timer_sheet}""" + PLAYER_JS
     return page(v["title"], body)
 
 @app.route("/stream/<vid>")
