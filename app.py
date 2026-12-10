@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.25 - 自拍视频家庭分享
+视频分享 v1.26 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -18,6 +18,7 @@ VIDEOS_DIR = os.path.join(DATA, "videos")
 THUMBS_DIR = os.path.join(DATA, "thumbs")
 CONFIG_PATH = os.path.join(DATA, "config.json")
 VIDEOS_JSON = os.path.join(DATA, "videos.json")
+WATCHLOG_JSON = os.path.join(DATA, "watchlog.json")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
@@ -30,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.25"
+    return "v1.26"
 
 VERSION = _app_version()
 PORT = 8090
@@ -149,6 +150,35 @@ def save_videos(v):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(v, f, ensure_ascii=False, indent=2)
     os.replace(tmp, VIDEOS_JSON)
+
+def load_watchlog():
+    # 观看日志: {成员名: {视频 id: {watched 累计看的秒数, position 看到的最远秒数,
+    # duration 视频总秒数, finished 是否看完, last 最后看的时间 "YYYY-MM-DD HH:MM"}}}
+    # 删人不删记录, 重建同名自动恢复; 改名跟着走 (见 admin_members 的 rename).
+    if os.path.exists(WATCHLOG_JSON):
+        try:
+            with open(WATCHLOG_JSON, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+def save_watchlog(w):
+    tmp = WATCHLOG_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(w, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, WATCHLOG_JSON)
+
+def _fmt_watch(s):
+    # 累计观看秒数 -> "1小时5分" / "2分钟" / "30秒"
+    s = int(s)
+    if s < 60:
+        return f"{s}秒"
+    m, sec = divmod(s, 60)
+    if m < 60:
+        return f"{m}分钟" if sec == 0 else f"{m}分{sec}秒"
+    h, m = divmod(m, 60)
+    return f"{h}小时{m}分" if m else f"{h}小时"
 
 def newest_first(vs):
     # 按上传时间倒序 (最新在前); 同一分钟内按原来顺序的后者 (后传的) 在前.
@@ -825,6 +855,57 @@ def api_unseen():
         return jsonify({"count": 0})
     return jsonify({"count": unseen_count(session.get("user", ""))})
 
+@app.route("/api/watch", methods=["POST"])
+@login_required
+def api_watch():
+    # 观看日志: 成员看视频时, 播放器每 10 秒报一次看到哪 + 这段时间实际播了多久;
+    # 暂停、播完、切后台、关页面时再补报一次. 只记成员, 管理员不记.
+    # position 记最远看到哪 (倒回去重看不扣); watched 累计实际播的秒数;
+    # 看到 95% 以上算看完. 照片没播放器, 不记.
+    if role() != "member":
+        return jsonify({"ok": True})
+    try:
+        d = request.get_json(force=True)
+    except Exception:
+        return jsonify({"ok": False}), 400
+    if not isinstance(d, dict):
+        return jsonify({"ok": False}), 400
+    vid = (d.get("vid") or "").strip()
+    try:
+        pos = float(d.get("position") or 0)
+        dur = float(d.get("duration") or 0)
+        delta = float(d.get("delta") or 0)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False}), 400
+    if pos < 0:
+        pos = 0
+    if dur < 0:
+        dur = 0
+    if delta < 0:
+        delta = 0
+    if delta > 60:
+        delta = 60  # 单次最多记 60 秒, 防止切后台后一次报个大数
+    v = find_video(vid) if vid else None
+    if not v or not can_view(v):
+        return jsonify({"ok": False, "error": "not found"}), 404
+    if v.get("kind") == "photo" or dur <= 0:
+        return jsonify({"ok": True})
+    me = session.get("user", "")
+    if not me:
+        return jsonify({"ok": True})
+    wl = load_watchlog()
+    mine = wl.get(me, {})
+    rec = mine.get(vid, {"watched": 0, "position": 0, "duration": dur, "finished": False, "last": ""})
+    rec["position"] = max(float(rec.get("position", 0)), pos)
+    rec["watched"] = float(rec.get("watched", 0)) + delta
+    rec["duration"] = dur
+    rec["finished"] = rec["position"] >= dur * 0.95
+    rec["last"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    mine[vid] = rec
+    wl[me] = mine
+    save_watchlog(wl)
+    return jsonify({"ok": True})
+
 # ---------- home / play ----------
 @app.route("/")
 @login_required
@@ -1076,6 +1157,39 @@ PLAYER_JS = """
   window.addEventListener('resize', function(){
     if(document.fullscreenElement === p || document.webkitFullscreenElement === p || p.classList.contains('fs-fake')) applyRot();
   });
+  // 观看日志: 成员看视频时, 每 10 秒往服务器报一次看到哪 + 这 10 秒实际播了多久;
+  // 暂停、播完、切后台、关页面时再补报一次. 只记成员, 管理员不记 (服务器那边也拦一道).
+  // played 只累计真正播的时间: 快进跳过的部分不算 (一次最多记 2 秒), 倒回去重看不扣.
+  // 用 sendBeacon 发 (关页面也能发出去), 没有 sendBeacon 就用 fetch + keepalive.
+  (function(){
+    var parts = window.location.pathname.split('/').filter(Boolean);
+    var prefix = parts.length ? '/' + parts[0] : '';
+    var vid = parts.length > 2 ? parts[2] : '';
+    if(!vid) return;
+    var played = 0, lastT = -1;
+    function send(){
+      if(!v.duration) return;
+      var body = JSON.stringify({vid: vid, position: v.currentTime, duration: v.duration, delta: played});
+      played = 0;
+      if(navigator.sendBeacon){
+        navigator.sendBeacon(prefix + '/api/watch', new Blob([body], {type: 'application/json'}));
+      } else {
+        fetch(prefix + '/api/watch', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: body, credentials: 'same-origin', keepalive: true}).catch(function(){});
+      }
+    }
+    v.addEventListener('timeupdate', function(){
+      if(!v.paused && isFinite(v.currentTime)){
+        if(lastT >= 0 && v.currentTime > lastT) played += Math.min(v.currentTime - lastT, 2);
+        lastT = v.currentTime;
+      }
+    });
+    v.addEventListener('play', function(){ lastT = v.currentTime; });
+    v.addEventListener('pause', function(){ send(); });
+    v.addEventListener('ended', function(){ send(); });
+    document.addEventListener('visibilitychange', function(){ if(document.hidden) send(); });
+    window.addEventListener('pagehide', function(){ send(); });
+    setInterval(function(){ if(!v.paused) send(); }, 10000);
+  })();
   syncPlay(); syncMute(); syncTime();
 })();
 </script>"""
@@ -1678,6 +1792,7 @@ def admin_home():
     <a class="mitem" href="/admin/tags"><b>标签管理</b><span>自己建标签，没填标签的视频都归到大类</span></a>
     <a class="mitem" href="/admin/members"><b>成员管理</b><span>给家里人建名字和密码；删人、改密码后那人立刻进不来</span></a>
     <a class="mitem" href="/admin/visibility"><b>成员可见</b><span>看每个人能看哪些视频，随时调整</span></a>
+    <a class="mitem" href="/admin/watchlog"><b>观看日志</b><span>看每个人看了哪些视频、看到哪里、有没有看完</span></a>
     <a class="mitem" href="/admin/backup"><b>备份数据</b><span>下载到手机/电脑，或存在服务器指定目录</span></a>
     <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改管理密码、改域名端口、开关下载</span></a>
     <a class="mitem" href="/admin/migrate"><b>迁移备份</b><span>导出整包、导入恢复、换服务器</span></a>
@@ -1849,7 +1964,7 @@ def admin_members():
                     if m.get("name") == name:
                         m["name"] = new
                 cfg["members"] = members
-                # 改名跟着走: 视频可见名单、已看记录、推送订阅里的旧名字换成新名字
+                # 改名跟着走: 视频可见名单、已看记录、观看日志、推送订阅里的旧名字换成新名字
                 vs = load_videos()
                 for v in vs:
                     vt = v.get("visible_to") or []
@@ -1862,6 +1977,10 @@ def admin_members():
                 subs = cfg.get("push_subs", {})
                 if name in subs:
                     subs[new] = subs.pop(name)
+                wl = load_watchlog()
+                if name in wl:
+                    wl[new] = wl.pop(name)
+                    save_watchlog(wl)
                 cfg["seen"] = seen
                 cfg["push_subs"] = subs
                 save_config(cfg)
@@ -1874,11 +1993,11 @@ def admin_members():
         rows += f"""<div class="vrow"><div><b>{n}</b><br><span class="muted">能看 {cnt} 个视频</span></div>
         <div class="vrow-act"><form method="post" class="inline"><input type="hidden" name="action" value="chpass"><input type="hidden" name="name" value="{n}">
         <input type="password" name="password" placeholder="新密码，至少4位" style="width:130px" required><button class="btn small">改密码</button></form>
-        <form method="post" class="inline" onsubmit="return confirm('改名后 {n} 要用新名字重新登录，原来看的视频和提醒都跟着新名字走。确定改名吗？')"><input type="hidden" name="action" value="rename"><input type="hidden" name="name" value="{n}">
+        <form method="post" class="inline" onsubmit="return confirm('改名后 {n} 要用新名字重新登录，原来看的视频、观看记录和提醒都跟着新名字走。确定改名吗？')"><input type="hidden" name="action" value="rename"><input type="hidden" name="name" value="{n}">
         <input name="new_name" placeholder="新名字" maxlength="20" style="width:90px" required><button class="btn small">改名</button></form>
         <form method="post" class="inline" onsubmit="return confirm('确定删除 {n} 吗？他立刻进不来，正在看的页面 10 秒内自动退回登录页。')"><input type="hidden" name="action" value="del"><input type="hidden" name="name" value="{n}"><button class="btn small danger">删除</button></form></div></div>"""
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员管理</h1>
-    <p class="muted">家里人每人一个名字和密码，都由你在这里建，他们自己建不了。删掉一个人、改了他的密码或名字，他正在看的页面 10 秒内自动退回登录页，再用原来的名字密码也进不来了；改名后他原来能看的视频和提醒都跟着新名字走。</p>
+    <p class="muted">家里人每人一个名字和密码，都由你在这里建，他们自己建不了。删掉一个人、改了他的密码或名字，他正在看的页面 10 秒内自动退回登录页，再用原来的名字密码也进不来了；改名后他原来能看的视频、观看记录和提醒都跟着新名字走。</p>
     <p><a class="btn ghost" href="/admin/visibility">去成员可见，调整每人能看哪些视频 →</a></p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     {rows or '<div class="empty">还没加成员。在下面加第一个，加好后旧的家人密码就停用了，大家改用自己的名字密码登录。</div>'}
@@ -1932,6 +2051,52 @@ def admin_visibility():
     {rows or '<div class="empty">还没有视频。</div>'}
     <p><button class="btn big">保存 {cur} 的可见范围</button></p></form>"""
     return page("成员可见", body)
+
+@app.route("/admin/watchlog")
+@admin_required
+def admin_watchlog():
+    # 观看日志: 管理员看每个人看了哪些视频、看到哪里、累计看了多久、有没有看完.
+    # 只有管理员能进; 家里人互相看不到. 只记视频, 照片不记; 下载到本地看的不计入.
+    cfg = load_config()
+    members = cfg.get("members", [])
+    names = [m.get("name", "") for m in members]
+    if not names:
+        return page("观看日志", """<a class="back" href="/admin">← 回管理</a><h1>观看日志</h1>
+        <div class="empty">还没加成员。先去 <a href="/admin/members">成员管理</a> 加人，有人看了视频，这里才有记录。</div>""")
+    cur = request.args.get("user", "")
+    if cur not in names:
+        cur = names[0]
+    tabs = "".join(f'<a class="mtab on" href="/admin/watchlog?user={n}">{n}</a>' if n == cur else f'<a class="mtab" href="/admin/watchlog?user={n}">{n}</a>' for n in names)
+    log = load_watchlog().get(cur, {})
+    vs = {v["id"]: v for v in load_videos()}
+    items = []
+    for vid, rec in log.items():
+        v = vs.get(vid)
+        if not v:
+            continue  # 视频删了就不显示, 记录还留着 (删人不删记录, 同理)
+        items.append((rec.get("last", ""), v, rec))
+    items.sort(key=lambda x: x[0], reverse=True)
+    total_watched = sum(int(float(r.get("watched", 0))) for _, _, r in items)
+    finished = sum(1 for _, _, r in items if r.get("finished"))
+    rows = ""
+    for last, v, rec in items:
+        pos = float(rec.get("position", 0))
+        dur = float(rec.get("duration", 0)) or float(v.get("duration") or 0)
+        pct = int(pos / dur * 100) if dur > 0 else 0
+        pct = max(0, min(100, pct))
+        fin = bool(rec.get("finished"))
+        badge = '<span class="tag" style="background:#16a34a;color:#fff">已看完</span>' if fin else '<span class="tag" style="background:#d97706;color:#fff">未看完</span>'
+        bar = '#22c55e' if fin else '#f59e0b'
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><b>{v['title']}</b> {badge}<br>
+        <div style="height:6px;background:var(--border);border-radius:3px;margin:8px 0;overflow:hidden"><div style="height:100%;width:{pct}%;background:{bar};border-radius:3px"></div></div>
+        <span class="muted">看到 {fmt_dur(pos)} / {fmt_dur(dur)} · 累计 {_fmt_watch(rec.get('watched', 0))} · 最后看 {(rec.get('last', '') or '')[5:]}</span></div></div>"""
+    body = f"""<a class="back" href="/admin">← 回管理</a><h1>观看日志</h1>
+    <p class="muted">看每个人看了哪些视频、看到哪里、累计看了多久、有没有看完。看到 95% 以上算看完；只记视频，下载到本地看的、照片不计入。</p>
+    <div class="mtabs">{tabs}</div>
+    <p class="muted">{cur} 共看了 {len(items)} 个视频 · {finished} 个已看完 · 累计 {_fmt_watch(total_watched)}</p>
+    {rows or '<div class="empty">' + cur + ' 还没看过视频。</div>'}
+    <p class="muted small">只有管理员能看到观看日志；家里人互相看不到。</p>"""
+    return page("观看日志", body)
 
 @app.route("/admin/videos", methods=["GET", "POST"])
 @admin_required

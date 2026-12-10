@@ -29,10 +29,10 @@ input[type=checkbox]{width:auto}
 .tag.ex{background:#b91c1c}
 html[data-theme="light"] .tag{background:#dbeafe;color:#1d4ed8}
 html[data-theme="light"] .tag.ex{background:#fee2e2;color:#b91c1c}
-/* 成员可见: 用户名是蓝色长方条, 选中亮蓝带圈, 没选中深蓝 */
+/* 成员可见/观看日志: 用户名是蓝色长方条, 选中变绿带圈, 没选中深蓝 */
 .mtabs{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
 .mtab{background:#1e3a8a;color:#dbeafe;border-radius:8px;padding:10px 20px;font-size:15px;font-weight:700}
-.mtab.on{background:#2563eb;color:#fff;box-shadow:0 0 0 2px #60a5fa}
+.mtab.on{background:#16a34a;color:#fff;box-shadow:0 0 0 2px #86efac}
 /* 标签详情: 现在哪个标签 → 目标标签 */
 .move{display:flex;align-items:center;gap:6px;margin:6px 0;flex-wrap:wrap}
 .move .arr{color:var(--link);font-weight:700}
