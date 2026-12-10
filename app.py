@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.20 - 自拍视频家庭分享
+视频分享 v1.21 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.20"
+    return "v1.21"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1386,17 +1386,32 @@ def _load_meta(uid):
         return None
 
 def _part_idxs(uid):
+    # 只认“大小对得上”的片: 传一半断了会留个半截 .part, 光认片号会把它当成已传,
+    # 续传就跳过它、拼出来的文件就缺尾巴. 所以这里按 meta 里的 size/total 算每片应有的大小, 对不上就不算已传.
     d = os.path.join(TMP_DIR, uid)
     if not os.path.isdir(d):
         return []
+    meta = _load_meta(uid)
     out = []
     for p in os.listdir(d):
         if p.endswith(".part"):
             try:
-                out.append(int(p.split(".")[0]))
+                idx = int(p.split(".")[0])
             except Exception:
-                pass
+                continue
+            if meta and meta.get("size") and meta.get("total"):
+                if os.path.getsize(os.path.join(d, p)) != _expected_chunk_size(meta, idx):
+                    continue
+            out.append(idx)
     return sorted(out)
+
+def _expected_chunk_size(meta, idx):
+    # 第 idx 片应有的字节数: 前面的片都是 5MB, 最后一片是剩下的
+    total = int(meta.get("total", 1))
+    size = int(meta.get("size", 0))
+    if idx < total - 1:
+        return CHUNK_SIZE
+    return size - (total - 1) * CHUNK_SIZE
 
 def _cleanup_old_sessions():
     # 删掉 7 天没动过的未完成上传 (meta 里的 updated_at, 没 meta 的按目录 mtime)
@@ -1515,6 +1530,15 @@ def upload_chunk():
             _save_meta(uid, meta)  # 刷新 updated_at
             return jsonify({"ok": True, "received": idx, "dup": True})
     f.save(part_path)
+    # 刚收到的片也要验大小: 传一半断了会留个半截 .part, 不验就把它当成已传, 拼出来的文件就缺尾巴.
+    # 对不上就删掉、报失败, 让客户端重传这一片.
+    if meta and meta.get("size") and meta.get("total"):
+        if os.path.getsize(part_path) != _expected_chunk_size(meta, idx):
+            try:
+                os.remove(part_path)
+            except Exception:
+                pass
+            return jsonify({"ok": False, "error": "分片没传全，请重试。"}), 400
     if meta:
         _save_meta(uid, meta)  # 刷新 updated_at
     else:
@@ -1539,16 +1563,8 @@ def upload_complete():
     if ext not in ALLOWED_EXT:
         return jsonify({"ok": False, "error": f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"}), 400
     d = os.path.join(TMP_DIR, uid)
-    parts = sorted([p for p in os.listdir(d)] if os.path.isdir(d) else [])
-    if not parts:
+    if not os.path.isdir(d):
         return jsonify({"ok": False, "error": "还没收到任何分片，请重新上传。"}), 400
-    # 按序号拼起来, 缺片就报错 (要和应有的总片数对上, 不然缺了尾巴的片也会被当成完整文件拼出来)
-    idxs = []
-    for p in parts:
-        try:
-            idxs.append(int(p.split(".")[0]))
-        except Exception:
-            pass
     meta = _load_meta(uid)
     total = 0
     if meta and meta.get("total"):
@@ -1558,10 +1574,13 @@ def upload_complete():
             total = int(request.form.get("total", "0"))
         except Exception:
             total = 0
+    # 按序号拼起来, 缺片或有半截片就报错 (只认大小对得上的片, 不然缺了尾巴的片也会被当成完整文件拼出来).
+    # 注意: 这里不删会话, 用户回上传页在“未完成的上传”里点继续, 只补传缺的片.
+    idxs = _part_idxs(uid)
     if total > 0:
-        if sorted(idxs) != list(range(total)):
+        if idxs != list(range(total)):
             return jsonify({"ok": False, "error": f"分片不完整，还差 {total - len(idxs)} 片，请把缺的片传完再点完成。"}), 400
-    elif sorted(idxs) != list(range(len(idxs))):
+    elif idxs != list(range(len(idxs))):
         return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
     vid = uuid.uuid4().hex[:12]
     tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
