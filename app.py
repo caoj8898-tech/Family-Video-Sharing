@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.15.4 - 自拍视频家庭分享
+视频分享 v1.16 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.15.4"
+    return "v1.16"
 
 VERSION = _app_version()
 PORT = 8090
@@ -970,6 +970,209 @@ def download(vid):
     return send_file(path, as_attachment=True, download_name=v["filename"])
 
 # ---------- upload / manage (admin) ----------
+# 断点续传 (上传页 JS, 单独放避免 f-string 花括号转义): 会话在服务端, 任何已登录设备都能看到;
+# 传一半断了, 打开上传页在“未完成的上传”里点继续、选同一个文件就能接着传 (已传分片不重传);
+# 回到前台自动续 (页面没被关掉时); 传的时候离开页面会提醒
+UPLOAD_JS = """
+<script>
+(function(){
+  var form = document.getElementById('upform');
+  if(!form || !window.fetch || !window.FormData) return;
+  var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
+      bar = document.getElementById('upbar'), txt = document.getElementById('uptext'),
+      pendingBox = document.getElementById('pending'), pendingList = document.getElementById('pendingList'),
+      resumeFile = document.getElementById('resumeFile');
+  var prefix = location.pathname;
+  while(prefix.length > 1 && prefix.charAt(prefix.length-1) === '/'){ prefix = prefix.slice(0, -1); }
+  if(prefix.slice(-7) === '/upload'){ prefix = prefix.slice(0, -7); }
+  var CHUNK = 5*1024*1024;
+  var activeUpload = null; // {file, uid, total, title, tag, vis, paused, done}
+  var resumeSession = null;
+
+  function fmtSize(n){ if(n>=1073741824) return (n/1073741824).toFixed(1)+' GB'; if(n>=1048576) return (n/1048576).toFixed(1)+' MB'; if(n>=1024) return Math.round(n/1024)+' KB'; return n+' B'; }
+  function newUid(){ return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2)); }
+  function sleep(ms){ return new Promise(function(res){ setTimeout(res, ms); }); }
+  function postForm(url, fd){ return fetch(url, {method:'POST', body:fd}).then(function(r){ return r.json().then(function(j){ return {r:r, j:j}; }); }); }
+
+  // 传一个文件 (新建或续传): 先问服务端哪些片已传, 只传缺的; 一片失败重试 3 次, 再失败就暂停, 回到页面自动续
+  function uploadFile(file, session, label){
+    var uid = session.uid, total = session.total;
+    activeUpload = {file:file, uid:uid, total:total, title:session.title, tag:session.tag, vis:session.vis, paused:false, done:false};
+    function setProg(i){
+      var pct = total ? Math.round(i/total*100) : 0;
+      bar.style.width = pct + '%';
+      txt.textContent = (label||'') + file.name + ' ' + pct + '% (' + i + '/' + total + ' 片)';
+    }
+    prog.style.display = 'block';
+    return fetch(prefix + '/upload/status?uid=' + encodeURIComponent(uid)).then(function(r){ return r.json(); }).then(function(st){
+      var have = {};
+      if(st && st.ok && st.uploaded){ st.uploaded.forEach(function(i){ have[i]=1; }); }
+      var uploadedNow = Object.keys(have).length;
+      setProg(uploadedNow);
+      var chain = Promise.resolve();
+      for(var i=0;i<total;i++){
+        if(have[i]) continue;
+        (function(i){
+          chain = chain.then(function(){
+            var attempt = 0;
+            function tryOnce(){
+              var fd = new FormData();
+              fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
+              fd.append('filename', file.name);
+              fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
+              return fetch(prefix + '/upload/chunk', {method:'POST', body:fd}).then(function(r){
+                if(!r.ok) throw new Error('HTTP ' + r.status);
+                return r.json();
+              }).then(function(j){
+                if(!j || !j.ok) throw new Error((j && j.error) || '分片失败');
+                uploadedNow++; setProg(uploadedNow);
+              }).catch(function(e){
+                attempt++;
+                if(attempt < 3){ return sleep(1000*attempt).then(tryOnce); }
+                throw e;
+              });
+            }
+            return tryOnce();
+          });
+        })(i);
+      }
+      return chain.then(function(){
+        txt.textContent = '正在拼 ' + file.name + '…';
+        var fd = new FormData();
+        fd.append('uid', uid); fd.append('filename', file.name); fd.append('total', total);
+        fd.append('title', session.title || '');
+        fd.append('tag', session.tag || '');
+        (session.vis||[]).forEach(function(v){ fd.append('vis', v); });
+        return fetch(prefix + '/upload/complete', {method:'POST', body:fd});
+      }).then(function(r){ return r.json().then(function(j){ return {r:r, j:j}; }); }).then(function(o){
+        if(o.j && o.j.ok){ activeUpload.done = true; return {ok:true, url:o.j.url}; }
+        throw new Error((o.j && o.j.error) || ('HTTP ' + o.r.status));
+      });
+    }).catch(function(e){
+      if(activeUpload){ activeUpload.paused = true; }
+      txt.textContent = '已暂停：' + file.name + '（' + e.message + '）。回到这个页面会自动接着传，也可以去“未完成的上传”里点继续。';
+      throw e;
+    });
+  }
+
+  // 新建上传: 先建会话, 再传
+  function startNewUpload(file, idx, totalFiles, titleOne, tag, vis){
+    var total = Math.max(1, Math.ceil(file.size / CHUNK));
+    var uid = newUid();
+    var fd = new FormData();
+    fd.append('uid', uid); fd.append('filename', file.name);
+    fd.append('size', file.size); fd.append('total', total);
+    fd.append('title', (totalFiles===1) ? titleOne : '');
+    fd.append('tag', tag);
+    vis.forEach(function(v){ fd.append('vis', v); });
+    return postForm(prefix + '/upload/start', fd).then(function(o){
+      if(!o.j || !o.j.ok) throw new Error((o.j && o.j.error) || '建上传失败');
+      return uploadFile(file, {uid:uid, total:total, title:(totalFiles===1)?titleOne:'', tag:tag, vis:vis}, '正在传第 '+(idx+1)+'/'+totalFiles+' 个：');
+    });
+  }
+
+  // 未完成列表 (打开上传页自动查; 电脑和手机上都能看到)
+  function loadPending(){
+    if(!pendingBox || !pendingList) return;
+    fetch(prefix + '/upload/sessions').then(function(r){ return r.json(); }).then(function(j){
+      var list = (j && j.ok && j.sessions) ? j.sessions : [];
+      if(!list.length){ pendingBox.style.display='none'; return; }
+      pendingBox.style.display='block';
+      pendingList.innerHTML = '';
+      list.forEach(function(s){
+        var pct = s.total ? Math.round(s.uploaded/s.total*100) : 0;
+        var div = document.createElement('div');
+        div.style.cssText = 'border:1px solid #334;padding:10px;border-radius:8px;margin:8px 0';
+        var b = document.createElement('b'); b.textContent = s.filename;
+        var s1 = document.createElement('span'); s1.className='muted small'; s1.textContent = ' ' + fmtSize(s.size);
+        var s2 = document.createElement('span'); s2.className='muted small'; s2.textContent = '已传 ' + s.uploaded + '/' + s.total + ' 片 (' + pct + '%)';
+        var b1 = document.createElement('button'); b1.className='btn small'; b1.textContent='继续传'; b1.style.marginRight='8px';
+        b1.onclick = function(){ resumeSession = s; resumeFile.click(); };
+        var b2 = document.createElement('button'); b2.className='btn small ghost'; b2.textContent='取消';
+        b2.onclick = function(){
+          if(!confirm('取消这个没传完的上传？已传的分片会删掉。')) return;
+          var fd = new FormData(); fd.append('uid', s.uid);
+          postForm(prefix + '/upload/cancel', fd).then(function(){ loadPending(); });
+        };
+        div.appendChild(b); div.appendChild(s1);
+        div.appendChild(document.createElement('br')); div.appendChild(s2);
+        div.appendChild(document.createElement('br'));
+        div.appendChild(b1); div.appendChild(b2);
+        pendingList.appendChild(div);
+      });
+    }).catch(function(){});
+  }
+
+  // 续传: 选文件, 核对名字+大小, 只传缺的片
+  if(resumeFile){
+    resumeFile.addEventListener('change', function(){
+      var file = resumeFile.files && resumeFile.files[0];
+      var s = resumeSession;
+      resumeSession = null; resumeFile.value = '';
+      if(!file || !s) return;
+      if(file.name !== s.filename || file.size !== s.size){
+        alert('请选同一个文件：' + s.filename + '（' + fmtSize(s.size) + '）。你选的是 ' + file.name + '（' + fmtSize(file.size) + '）。');
+        return;
+      }
+      btn.disabled = true; prog.style.display='block';
+      uploadFile(file, {uid:s.uid, total:s.total, title:s.title||'', tag:s.tag||'', vis:s.vis||[]}, '续传：').then(function(o){
+        if(o && o.ok){ txt.textContent='传完了，正在跳到播放页…'; setTimeout(function(){ location.href=o.url; }, 600); }
+      }).catch(function(){ btn.disabled=false; loadPending(); });
+    });
+  }
+
+  // 回到前台自动续 (页面没被关掉、文件还在内存里时)
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState === 'visible' && activeUpload && activeUpload.paused && !activeUpload.done){
+      var a = activeUpload;
+      txt.textContent = '回到页面，自动接着传 ' + a.file.name + '…';
+      activeUpload.paused = false;
+      uploadFile(a.file, {uid:a.uid, total:a.total, title:a.title, tag:a.tag, vis:a.vis}, '续传：').then(function(o){
+        if(o && o.ok){ txt.textContent='传完了，正在跳到播放页…'; setTimeout(function(){ location.href=o.url; }, 600); }
+      }).catch(function(){});
+    }
+  });
+
+  // 传的时候离开页面要提醒
+  window.addEventListener('beforeunload', function(e){
+    if(activeUpload && !activeUpload.done){ e.preventDefault(); e.returnValue=''; }
+  });
+
+  form.addEventListener('submit', function(ev){
+    var files = document.getElementById('upfile').files;
+    if(!files || !files.length) return;
+    ev.preventDefault();
+    btn.disabled = true; prog.style.display='block';
+    var tag = document.getElementById('uptag').value;
+    var vis = [];
+    document.querySelectorAll('input[name=vis]:checked').forEach(function(c){ vis.push(c.value); });
+    var titleOne = document.getElementById('uptitle').value;
+    var done=0, failed=0, firstUrl=null;
+    var seq = Promise.resolve();
+    for(var f=0; f<files.length; f++){
+      (function(f){ seq = seq.then(function(){
+        return startNewUpload(files[f], f, files.length, titleOne, tag, vis).then(function(o){
+          if(o && o.ok){ done++; if(!firstUrl) firstUrl=o.url; }
+        }).catch(function(e){ failed++; });
+      }); })(f);
+    }
+    seq.then(function(){
+      loadPending();
+      if(failed===0){
+        if(files.length===1 && firstUrl){ location.href=firstUrl; }
+        else { txt.textContent='全部传完：'+done+' 个成功。正在回首页…'; setTimeout(function(){ location.href=prefix+'/'; }, 800); }
+      } else {
+        txt.textContent='传完：'+done+' 个成功，'+failed+' 个失败（失败的在“未完成的上传”里点继续就能接着传）。';
+        btn.disabled=false;
+        if(done>0) setTimeout(function(){ location.href=prefix+'/'; }, 2000);
+      }
+    });
+  });
+  loadPending();
+})();
+</script>
+"""
+
 @app.route("/upload", methods=["GET", "POST"])
 @admin_required
 def upload():
@@ -1003,87 +1206,137 @@ def upload():
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
     body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 自动做 faststart（在线播秒开）；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
+    <div id="pending" style="display:none;margin:12px 0"><h3 style="margin:0 0 4px">未完成的上传</h3><p class="muted small">传一半断了（关页面、切后台、断网），点“继续传”，再选同一个文件，就能接着传，已传的分片不用重传。电脑和手机上都能看到，哪个设备上有这个文件就能在哪个设备上接着传。</p><div id="pendingList"></div></div>
+    <input type="file" id="resumeFile" style="display:none">
     <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件（可一次选多个，批量传）<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" multiple required></label>
     <label>标题（只传一个文件时用，不填就用文件名；传多个时每个文件都用自己的文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
     <label>分类标签 <span class="muted small">输入已有的标签名，或写个新名字就新建一个；不填就归到大类</span><input name="tag" id="uptag" list="taglist" placeholder="不填就归到大类"><datalist id="taglist">{tag_opts}</datalist></label>
     {vis_html}
     <button class="btn big" id="upbtn">开始上传</button></form>
     <div id="upprog" style="display:none;margin-top:12px"><div style="height:10px;background:#223;border-radius:5px;overflow:hidden"><div id="upbar" style="height:100%;width:0%;background:#2f7df6"></div></div><p class="muted small" id="uptext">准备上传…</p></div>
-    <p class="muted small">大文件分片传，上传时别关页面；传完自动跳到播放页（传多个就跳回首页）。</p></div>
-    <script>
-    (function(){{
-      var form = document.getElementById('upform');
-      if(!form || !window.fetch || !window.FormData) return;
-      form.addEventListener('submit', function(ev){{
-        var files = document.getElementById('upfile').files;
-        if(!files || !files.length) return;
-        ev.preventDefault();
-        var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
-            bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
-        btn.disabled = true; prog.style.display = 'block';
-        var prefix = location.pathname.replace(/\\/+$/, '').replace(/\\/upload$/, '');
-        var CHUNK = 5*1024*1024;
-        var tag = document.getElementById('uptag').value;
-        var vis = [];
-        document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ vis.push(c.value); }});
-        var titleOne = document.getElementById('uptitle').value;
-        var done = 0, failed = 0, firstUrl = null;
-        function uploadOne(file, idx, totalFiles){{
-          var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
-          var total = Math.max(1, Math.ceil(file.size / CHUNK));
-          function setProg(i){{
-            var pct = Math.round(i/total*100);
-            bar.style.width = pct + '%';
-            txt.textContent = '正在传第 ' + (idx+1) + '/' + totalFiles + ' 个：' + file.name + ' ' + pct + '% (' + i + '/' + total + ' 片)';
-          }}
-          setProg(0);
-          var chain = Promise.resolve();
-          for(var i=0;i<total;i++){{
-            (function(i){{
-              chain = chain.then(function(){{
-                var fd = new FormData();
-                fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
-                fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
-                return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
-                  if(!r.ok) throw new Error(file.name + ' 第 ' + (i+1) + ' 片传失败 (HTTP ' + r.status + ')');
-                  return r.json();
-                }}).then(function(){{ setProg(i+1); }});
-              }});
-            }})(i);
-          }}
-          return chain.then(function(){{
-            txt.textContent = '正在拼 ' + file.name + '…';
-            var fd = new FormData();
-            fd.append('uid', uid); fd.append('filename', file.name);
-            fd.append('title', (totalFiles === 1) ? titleOne : '');
-            fd.append('tag', tag);
-            vis.forEach(function(v){{ fd.append('vis', v); }});
-            return fetch(prefix + '/upload/complete', {{method:'POST', body:fd}});
-          }}).then(function(r){{ return r.json().then(function(j){{ return {{r:r, j:j}}; }}); }}).then(function(o){{
-            if(o.j && o.j.ok){{ done++; if(!firstUrl) firstUrl = o.j.url; }}
-            else {{ failed++; txt.textContent = file.name + ' 失败：' + ((o.j && o.j.error) || ('HTTP ' + o.r.status)); }}
-          }});
-        }}
-        var seq = Promise.resolve();
-        for(var f=0; f<files.length; f++){{
-          (function(f){{ seq = seq.then(function(){{ return uploadOne(files[f], f, files.length); }}); }})(f);
-        }}
-        seq.then(function(){{
-          if(failed === 0){{
-            if(files.length === 1 && firstUrl){{ location.href = firstUrl; }}
-            else {{ txt.textContent = '全部传完：' + done + ' 个成功。正在回首页…'; setTimeout(function(){{ location.href = prefix + '/'; }}, 800); }}
-          }} else {{
-            txt.textContent = '传完：' + done + ' 个成功，' + failed + ' 个失败（失败的可以重新选再传）。';
-            btn.disabled = false;
-            if(done > 0) setTimeout(function(){{ location.href = prefix + '/'; }}, 2000);
-          }}
-        }}).catch(function(e){{
-          txt.textContent = '上传失败：' + e.message + '，请重试（网络断了可以重新点开始上传）。'; btn.disabled = false;
-        }});
-      }});
-    }})();
-    </script>"""
+    <p class="muted small">大文件分片传；传一半断了不用怕，打开上传页就能在“未完成的上传”里接着传，已传的分片不用重传。传的时候别关页面，离开时会提醒。</p></div>"""
+    body += UPLOAD_JS
     return page("上传视频", body)
+
+# ---- 断点续传: 上传会话存在服务端 (data/tmp/<uid>/meta.json), 任何已登录的设备都能看到并续传 ----
+SESSION_TTL = 7 * 24 * 3600  # 没传完的上传 7 天后过期清理
+
+def _meta_path(uid):
+    return os.path.join(TMP_DIR, uid, "meta.json")
+
+def _save_meta(uid, meta):
+    meta["updated_at"] = time.time()
+    try:
+        with open(_meta_path(uid), "w") as f:
+            json.dump(meta, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+def _load_meta(uid):
+    try:
+        with open(_meta_path(uid)) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+def _part_idxs(uid):
+    d = os.path.join(TMP_DIR, uid)
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for p in os.listdir(d):
+        if p.endswith(".part"):
+            try:
+                out.append(int(p.split(".")[0]))
+            except Exception:
+                pass
+    return sorted(out)
+
+def _cleanup_old_sessions():
+    # 删掉 7 天没动过的未完成上传 (meta 里的 updated_at, 没 meta 的按目录 mtime)
+    if not os.path.isdir(TMP_DIR):
+        return
+    now = time.time()
+    for name in os.listdir(TMP_DIR):
+        d = os.path.join(TMP_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        meta = _load_meta(name)
+        ts = meta.get("updated_at", 0) if meta else os.path.getmtime(d)
+        if now - ts > SESSION_TTL:
+            shutil.rmtree(d, ignore_errors=True)
+
+@app.route("/upload/start", methods=["POST"])
+@admin_required
+def upload_start():
+    # 建一个上传会话 (断点续传用): 客户端先调这个拿 uid, 再一片一片传; 断了以后凭 uid + 文件名/大小就能续
+    uid = (request.form.get("uid") or "").strip()
+    filename = (request.form.get("filename") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid) or not filename:
+        return jsonify({"ok": False, "error": "参数不对"}), 400
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_EXT:
+        return jsonify({"ok": False, "error": f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"}), 400
+    try:
+        size = int(request.form.get("size", "0"))
+        total = int(request.form.get("total", "1"))
+    except Exception:
+        return jsonify({"ok": False, "error": "参数不对"}), 400
+    if size <= 0 or total < 1 or total > 2000:
+        return jsonify({"ok": False, "error": "参数不对"}), 400
+    d = os.path.join(TMP_DIR, uid)
+    os.makedirs(d, exist_ok=True)
+    meta = _load_meta(uid) or {}
+    meta.update({
+        "uid": uid, "filename": filename, "size": size, "total": total,
+        "title": request.form.get("title", "").strip(),
+        "tag": request.form.get("tag", "").strip(),
+        "vis": request.form.getlist("vis"),
+        "created_at": meta.get("created_at", time.time()),
+    })
+    _save_meta(uid, meta)
+    return jsonify({"ok": True, "uid": uid})
+
+@app.route("/upload/sessions")
+@admin_required
+def upload_sessions():
+    # 列出没传完的上传 (任何已登录设备都能看到, 哪个设备上有这个文件就能在哪个设备上续传)
+    _cleanup_old_sessions()
+    out = []
+    if os.path.isdir(TMP_DIR):
+        for name in sorted(os.listdir(TMP_DIR)):
+            meta = _load_meta(name)
+            if not meta:
+                continue
+            out.append({
+                "uid": name, "filename": meta.get("filename", ""),
+                "size": meta.get("size", 0), "total": meta.get("total", 0),
+                "uploaded": len(_part_idxs(name)),
+                "title": meta.get("title", ""), "tag": meta.get("tag", ""),
+                "vis": meta.get("vis", []),
+                "created_at": meta.get("created_at", 0), "updated_at": meta.get("updated_at", 0),
+            })
+    out.sort(key=lambda s: s.get("updated_at", 0), reverse=True)
+    return jsonify({"ok": True, "sessions": out})
+
+@app.route("/upload/status")
+@admin_required
+def upload_status():
+    # 续传时查哪些片已传, 只传缺的
+    uid = (request.args.get("uid") or "").strip()
+    meta = _load_meta(uid) if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid) else None
+    if not meta:
+        return jsonify({"ok": False, "error": "没有这个上传"}), 404
+    return jsonify({"ok": True, "uid": uid, "total": meta.get("total", 0), "uploaded": _part_idxs(uid)})
+
+@app.route("/upload/cancel", methods=["POST"])
+@admin_required
+def upload_cancel():
+    uid = (request.form.get("uid") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid):
+        return jsonify({"ok": False, "error": "参数不对"}), 400
+    shutil.rmtree(os.path.join(TMP_DIR, uid), ignore_errors=True)
+    return jsonify({"ok": True})
 
 @app.route("/upload/chunk", methods=["POST"])
 @admin_required
@@ -1104,7 +1357,29 @@ def upload_chunk():
         return jsonify({"ok": False, "error": "no chunk"}), 400
     d = os.path.join(TMP_DIR, uid)
     os.makedirs(d, exist_ok=True)
-    f.save(os.path.join(d, f"{idx}.part"))
+    part_path = os.path.join(d, f"{idx}.part")
+    meta = _load_meta(uid)
+    if meta and meta.get("size") and meta.get("total"):
+        # 已传过的片不用重传 (断点续传): 比一下大小, 对得上就直接认
+        if idx < meta["total"] - 1:
+            expect = CHUNK_SIZE
+        else:
+            expect = meta["size"] - (meta["total"] - 1) * CHUNK_SIZE
+        if os.path.exists(part_path) and os.path.getsize(part_path) == expect:
+            _save_meta(uid, meta)  # 刷新 updated_at
+            return jsonify({"ok": True, "received": idx, "dup": True})
+    f.save(part_path)
+    if meta:
+        _save_meta(uid, meta)  # 刷新 updated_at
+    else:
+        # 没调 /upload/start 就直接传片 (老客户端): 顺手建个最小 meta, 让它也能出现在未完成列表里
+        _save_meta(uid, {
+            "uid": uid,
+            "filename": (request.form.get("filename") or "").strip(),
+            "size": 0, "total": total,
+            "title": "", "tag": "", "vis": [],
+            "created_at": time.time(),
+        })
     return jsonify({"ok": True, "received": idx})
 
 @app.route("/upload/complete", methods=["POST"])
@@ -1121,14 +1396,26 @@ def upload_complete():
     parts = sorted([p for p in os.listdir(d)] if os.path.isdir(d) else [])
     if not parts:
         return jsonify({"ok": False, "error": "还没收到任何分片，请重新上传。"}), 400
-    # 按序号拼起来, 缺片就报错
+    # 按序号拼起来, 缺片就报错 (要和应有的总片数对上, 不然缺了尾巴的片也会被当成完整文件拼出来)
     idxs = []
     for p in parts:
         try:
             idxs.append(int(p.split(".")[0]))
         except Exception:
             pass
-    if sorted(idxs) != list(range(len(idxs))):
+    meta = _load_meta(uid)
+    total = 0
+    if meta and meta.get("total"):
+        total = int(meta["total"])
+    else:
+        try:
+            total = int(request.form.get("total", "0"))
+        except Exception:
+            total = 0
+    if total > 0:
+        if sorted(idxs) != list(range(total)):
+            return jsonify({"ok": False, "error": f"分片不完整，还差 {total - len(idxs)} 片，请把缺的片传完再点完成。"}), 400
+    elif sorted(idxs) != list(range(len(idxs))):
         return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
     vid = uuid.uuid4().hex[:12]
     tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
