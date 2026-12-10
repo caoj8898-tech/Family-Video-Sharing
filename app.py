@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.23 - 自拍视频家庭分享
+视频分享 v1.24 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -30,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.23"
+    return "v1.24"
 
 VERSION = _app_version()
 PORT = 8090
@@ -970,6 +970,8 @@ PLAYER_JS = """
   }
   // 画中画 (底部右端): 标准网页接口, iPhone Safari / Chrome / 安卓 / 华为浏览器都能调;
   // 鸿蒙 4.3 和以后的鸿蒙 NEXT (6/7) 浏览器也是 Chromium 内核, 理论上也能用. 不支持就提示一句.
+  // iOS Safari: 标准接口常直接拒绝 (视频暂停/假全屏时), 被拒了要接着试 webkit 接口, 不能就此放弃;
+  // 退出也要认 webkit 状态, 不然 iPhone 上进了画中画再点退不出来.
   if(btnPip){
     btnPip.addEventListener('click', function(e){
       e.stopPropagation();
@@ -977,8 +979,18 @@ PLAYER_JS = """
         document.exitPictureInPicture().catch(function(){});
         return;
       }
+      if(v.webkitPresentationMode === 'picture-in-picture'){
+        v.webkitSetPresentationMode('inline');
+        return;
+      }
       if(v.requestPictureInPicture){
-        v.requestPictureInPicture().catch(function(){ alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。'); });
+        v.requestPictureInPicture().catch(function(){
+          if(v.webkitSetPresentationMode){
+            try { v.webkitSetPresentationMode('picture-in-picture'); } catch(err){ alert('这个浏览器不支持画中画。'); }
+          } else {
+            alert('画中画没打开：这个浏览器不支持，或者视频还没开始播。');
+          }
+        });
         return;
       }
       if(v.webkitSetPresentationMode){
