@@ -29,6 +29,24 @@ cfg_val() {
     python3 -c "import json;print(json.load(open('$APP_DIR/data/config.json')).get('$1',''))" 2>/dev/null
 }
 
+cfg_set() {
+    # 改 config.json 里的一个值 (只改这个键, 别的原样不动)
+    python3 -c "import json,sys; p='$APP_DIR/data/config.json'; c=json.load(open(p)); c[sys.argv[1]]=sys.argv[2]; json.dump(c, open(p,'w'), ensure_ascii=False, indent=2)" "$1" "$2" 2>/dev/null
+}
+
+gen_uuid() {
+    # 随机生成一个标准 UUID
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        cat /proc/sys/kernel/random/uuid
+    else
+        python3 -c "import uuid; print(uuid.uuid4())" 2>/dev/null
+    fi
+}
+
+valid_uuid() {
+    [[ "$1" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
+
 cur_ver() {
     if [ -f "$APP_DIR/VERSION" ]; then cat "$APP_DIR/VERSION"; else say "未知"; fi
 }
@@ -56,7 +74,8 @@ do_status() {
     if health_ok; then say "网页: 正常"; else say "网页: 没响应 (服务可能没起来, 或还没做第一次设置)"; fi
 }
 
-do_login() {
+# 登录地址子菜单 (v1.19): 1 只看地址 (不问改不改), 2 改 UUID, 0 回主菜单
+do_login_show() {
     local port uuid ip domain thost
     port="$(cfg_val port)"; [ -z "$port" ] && port=8090
     uuid="$(cfg_val path_uuid)"
@@ -68,6 +87,43 @@ do_login() {
     [ -n "$thost" ] && say "  https://$thost/$uuid/  (隧道, 推荐: 家人用这个, 能装 App、能收提醒)"
     say "  http://$ip:$port/$uuid/"
     [ -n "$domain" ] && say "  http://$domain:$port/$uuid/"
+}
+
+do_uuid_change() {
+    need_root || return
+    local old new input
+    old="$(cfg_val path_uuid)"
+    if [ -z "$old" ]; then say "还没做第一次设置: 先打开网页设密码和 UUID"; return; fi
+    say "当前 UUID: $old"
+    read -p "${Y}新 UUID (直接回车随机生成一个, 或粘贴一个标准 UUID): ${N}" input
+    if [ -z "$input" ]; then
+        new="$(gen_uuid)"
+    else
+        new="$(printf '%s' "$input" | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+    fi
+    if ! valid_uuid "$new"; then say "UUID 格式不对, 没改 (要 8-4-4-4-12 位十六进制, 比如 550e8400-e29b-41d4-a716-446655440000)"; return; fi
+    if [ "$new" = "$old" ]; then say "和原来的一样, 没改"; return; fi
+    cfg_set path_uuid "$new" || { say "写 config.json 失败, 没改"; return; }
+    say "UUID 已改! 新登录地址:"
+    do_login_show
+    say "旧地址已失效, 密码不变。把新地址只发给家里人。"
+}
+
+login_menu() {
+    while true; do
+        echo ""
+        say "== 登录地址 =="
+        say "1) 查看登录地址"
+        say "2) 改登录地址 UUID"
+        say "0) 返回主菜单"
+        read -p "${Y}选一个 [0-2]: ${N}" t
+        case "$t" in
+            1) do_login_show; read -p "${Y}按回车回登录地址菜单${N}" ;;
+            2) do_uuid_change; read -p "${Y}按回车回登录地址菜单${N}" ;;
+            0) return ;;
+            *) say "没有这个选项" ;;
+        esac
+    done
 }
 
 do_backup() {
@@ -379,7 +435,7 @@ while true; do
     say "1) 查看状态"
     say "2) 重启服务"
     say "3) 一键加速未加速视频"
-    say "4) 查看登录地址"
+    say "4) 查看/改变登陆地址"
     say "5) 隧道管理"
     say "6) 备份数据"
     say "7) 升级到最新版"
@@ -390,7 +446,7 @@ while true; do
         1) do_status ;;
         2) need_root && { systemctl restart "$SERVICE"; sleep 2; do_status; } ;;
         3) do_faststart_all ;;
-        4) do_login ;;
+        4) login_menu ;;
         5) tunnel_menu ;;
         6) do_backup ;;
         7) do_upgrade ;;
