@@ -7,7 +7,7 @@ DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
 """
 import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote as urlquote
 from flask import Flask, request, session, redirect, url_for, send_file, send_from_directory, jsonify, render_template_string, abort
 
@@ -168,6 +168,51 @@ def save_watchlog(w):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(w, f, ensure_ascii=False, indent=2)
     os.replace(tmp, WATCHLOG_JSON)
+
+# 所有显示给用户看的时间都固定用北京时间 (UTC+8), 不管服务器在哪个时区.
+# DD 服务器是 UTC, 直接用 datetime.now() 会比北京时间慢 8 小时, 看着像美国时间.
+BEIJING_TZ = timezone(timedelta(hours=8))
+def beijing_now():
+    return datetime.now(timezone.utc).astimezone(BEIJING_TZ)
+
+def migrate_tz_once():
+    # 一次性迁移: v1.28 之前存的时间都是服务器本地时间 (DD 是 UTC),
+    # 升到 v1.28 后统一改成北京时间, 已存的 +8 小时转过去, 只转一次 (config 里记个旗).
+    # 新存的时间直接就是北京时间, 不用再转.
+    try:
+        cfg = load_config()
+    except Exception:
+        return
+    if cfg.get("tz_beijing_migrated"):
+        return
+    def shift(ts):
+        try:
+            d = datetime.strptime(ts, "%Y-%m-%d %H:%M")
+        except Exception:
+            return ts
+        return (d + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M")
+    try:
+        vs = load_videos()
+        for v in vs:
+            if v.get("created"):
+                v["created"] = shift(v["created"])
+        save_videos(vs)
+    except Exception:
+        pass
+    try:
+        wl = load_watchlog()
+        for _m, recs in wl.items():
+            for _vid, rec in recs.items():
+                if rec.get("last"):
+                    rec["last"] = shift(rec["last"])
+        save_watchlog(wl)
+    except Exception:
+        pass
+    try:
+        cfg["tz_beijing_migrated"] = True
+        save_config(cfg)
+    except Exception:
+        pass
 
 def _fmt_watch(s):
     # 累计观看秒数 -> "1小时5分" / "2分钟" / "30秒"
@@ -372,7 +417,7 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
             save_config(_cfg)
     v = {"id": vid, "title": _title, "tag": _tag, "filename": fname,
          "size": os.path.getsize(path), "duration": duration,
-         "created": datetime.now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
+         "created": beijing_now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
          "visible_to": [x for x in (vis_list or []) if x in member_names()],
          "kind": kind}
     vs = load_videos()
@@ -597,38 +642,32 @@ syncBadge();
 
 # 成员首页的"新视频提醒"卡片: 只在成员首页显示. __PREFIX__ 由 home() 换成实际的 UUID 前缀.
 # 浏览器不支持 Push 就不显示卡片; 点开启会先要通知权限, 再订阅并把订阅发给服务器.
-PUSH_CARD_HTML = """<div class="card" id="pushCard"><div id="pushHead" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer"><b>新视频提醒</b><span class="muted small" id="pushHeadState">›</span></div>
-<div id="pushBody" style="display:none">
-<p class="muted small">管理员上传新视频后，你手机主屏幕图标右上角会出现数字（几个新视频没看就是几）。点下面开启，浏览器会问要不要允许通知；要 HTTPS 地址打开才有效。</p>
-<p><button class="btn" id="pushOnBtn" type="button">开启提醒</button> <button class="btn ghost" id="pushOffBtn" type="button" style="display:none">关闭提醒</button></p>
-<p class="muted small" id="pushState"></p></div></div>
+PUSH_CARD_HTML = """<div class="card" id="pushCard"><div style="display:flex;justify-content:space-between;align-items:center"><b id="pushLabel" style="cursor:pointer">新视频提醒</b><div class="tswitch" id="pushSwitch"><div class="tknob" id="pushKnob"></div></div></div>
+<p class="muted small" id="pushState" style="display:none;margin:10px 0 0">管理员上传新视频后，主屏幕图标上会出现数字提醒。</p></div>
 <script>(function(){
 var card=document.getElementById('pushCard');
 if(!card) return;
-var state=document.getElementById('pushState'),on=document.getElementById('pushOnBtn'),off=document.getElementById('pushOffBtn');
-var head=document.getElementById('pushHead'),body=document.getElementById('pushBody'),headState=document.getElementById('pushHeadState');
-var headStatus='›'; // 回缩时标题右边显示的状态, refresh() 里会改成“已开启 ›”或“未开启 ›”
-function setHead(){ if(headState) headState.textContent = (body && body.style.display === 'none') ? headStatus : '收起 ›'; }
-// 平时只显示一行标题, 点一下才展开完整内容; 再点收回去.
-if(head && body){
-  head.addEventListener('click', function(){
-    body.style.display = (body.style.display === 'none') ? '' : 'none';
-    setHead();
-  });
+var state=document.getElementById('pushState'),
+    sw=document.getElementById('pushSwitch'), knob=document.getElementById('pushKnob'),
+    label=document.getElementById('pushLabel');
+var on=false, busy=false, collapseTimer=null;
+// 苹果拨动开关就是开/关: 拨开变绿是开提醒, 拨回来变灰是关提醒; 原来“开启提醒 / 关闭提醒”两个按钮没了.
+// 平时只留一行 (标题 + 开关), 说明藏着; 点标题展开/收起, 拨开关自动展开显示状态,
+// 成功 3 秒自己缩回去, 失败多留一会儿 (6 秒) 再缩.
+function setSwitch(v){
+  on=v;
+  sw.classList.toggle('on', !!v);
+  knob.style.left = v ? '22px' : '2px';
 }
-// 浏览器缺了推送要用的东西, 以前是直接把整张卡藏起来, 用户还以为没这个功能.
-// 现在卡片照样显示, 把缺什么、怎么办写清楚.
-var missing=[];
-if(!('serviceWorker' in navigator)) missing.push('Service Worker');
-if(!('PushManager' in window)) missing.push('推送');
-if(!('Notification' in window)) missing.push('通知');
-if(missing.length){
-  if(on) on.style.display='none';
-  if(state) state.textContent='这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里点开启提醒。';
-  headStatus='不支持 ›'; setHead();
-  return;
-}
+function expand(){ state.style.display=''; }
+function collapse(){ state.style.display='none'; }
+function scheduleCollapse(ms){ clearTimeout(collapseTimer); collapseTimer=setTimeout(collapse, ms); }
 function say(t){if(state)state.textContent=t;}
+label.addEventListener('click', function(){
+  clearTimeout(collapseTimer);
+  if(state.style.display==='none'){ expand(); }
+  else { collapse(); }
+});
 function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var r=atob(s),a=new Uint8Array(r.length);for(var i=0;i<r.length;i++)a[i]=r.charCodeAt(i);return a;}
 function withTimeout(p,ms,msg){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error(msg));},ms);})]);}
 // 拿 Service Worker 注册: 有现成的就用, 没有就注册一个; 10 秒没结果就报错, 别静悄悄卡住.
@@ -643,29 +682,74 @@ function getReg(){
   }catch(e){p=Promise.reject(e);}
   return withTimeout(p,10000,'等 Service Worker 超时');
 }
-function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';say('提醒已开启：上传新视频后图标上会出现数字。');headStatus='已开启 ›';}else{on.style.display='';off.style.display='none';say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'');headStatus='未开启 ›';}setHead();}).catch(function(){});}
-on.onclick=function(){
+// 浏览器缺了推送要用的东西: 开关拨不动 (灰的), 原因写在下面, 点标题能看到.
+var missing=[];
+if(!('serviceWorker' in navigator)) missing.push('Service Worker');
+if(!('PushManager' in window)) missing.push('推送');
+if(!('Notification' in window)) missing.push('通知');
+if(missing.length){
+  sw.style.opacity='0.5';
+  sw.style.pointerEvents='none';
+  say('这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里开提醒。');
+  return;
+}
+function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){setSwitch(true);say('提醒已开启：上传新视频后图标上会出现数字。');}else{setSwitch(false);say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'管理员上传新视频后，主屏幕图标上会出现数字提醒。');}}).catch(function(){});}
+function enable(){
+  if(busy) return; busy=true;
+  expand();
   say('正在开启…');
-  if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来点开启提醒。');return;}
+  if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来开提醒。');setSwitch(false);busy=false;scheduleCollapse(6000);return;}
   var done=false;
-  function fail(msg){if(!done){done=true;say(msg);}}
+  function fail(msg){if(!done){done=true;say(msg);setSwitch(false);busy=false;scheduleCollapse(6000);}}
   // 整个流程 15 秒没完成就报超时: 有些安卓 Chrome 上 requestPermission() 弹不出窗口也不返回, 不能一直卡在“正在开启…”
-  var timer=setTimeout(function(){fail('开启超时：浏览器没弹出允许通知的窗口。点 Chrome 地址栏左边的锁图标 → 网站设置 → 通知，改成允许，再回来点开启提醒。');},15000);
+  var timer=setTimeout(function(){fail('开启超时：浏览器没弹出允许通知的窗口。点 Chrome 地址栏左边的锁图标 → 网站设置 → 通知，改成允许，再回来开提醒。');},15000);
   var p;
-  try{p=Notification.requestPermission();}catch(e){clearTimeout(timer);say('开启失败：'+e);return;}
+  try{p=Notification.requestPermission();}catch(e){clearTimeout(timer);say('开启失败：'+e);setSwitch(false);busy=false;scheduleCollapse(6000);return;}
   // 允许通知这一步也加 8 秒超时, 弹不出窗口就别死等
   Promise.race([Promise.resolve(p),new Promise(function(_,rej){setTimeout(function(){rej(new Error('等允许通知超时'));},8000);})]).then(function(perm){
     if(done)return;
-    if(perm!=='granted'){clearTimeout(timer);say('没允许通知，开不了提醒。');return;}
+    if(perm!=='granted'){clearTimeout(timer);say('没允许通知，开不了提醒。');setSwitch(false);busy=false;scheduleCollapse(6000);return;}
     return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){
-      if(!d.publicKey){clearTimeout(timer);say('服务器还没生成推送密钥，稍后再试。');return;}
+      if(!d.publicKey){clearTimeout(timer);say('服务器还没生成推送密钥，稍后再试。');setSwitch(false);busy=false;scheduleCollapse(6000);return;}
       return getReg().then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){
         return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});
-      }).then(function(){clearTimeout(timer);say('提醒已开启。');refresh();});
+      }).then(function(){clearTimeout(timer);say('提醒已开启。');busy=false;refresh();scheduleCollapse(3000);});
     });
   }).catch(function(e){clearTimeout(timer);var m=(e&&e.message?e.message:String(e));if(/push service|Registration failed/i.test(m)){fail('这台手机连不上 Google 推送服务（华为手机没有谷歌服务），推送开不了，刷新也没用。家里人打开 APP 就能看到新视频，不用等推送。');}else{fail('开启失败：'+m+'。试试刷新页面再点一次。');}});
-};
-off.onclick=function(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){refresh();if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});}).catch(function(){say('关闭失败，刷新页面再试。');});};
+}
+function disable(){
+  if(busy) return; busy=true;
+  expand();
+  getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){busy=false;if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});say('提醒已关闭。');refresh();scheduleCollapse(3000);}).catch(function(){busy=false;say('关闭失败，刷新页面再试。');refresh();scheduleCollapse(6000);});
+}
+// 开关: 点按切换; 拖动圆钮滑到哪边算哪边
+var dragging=false, startX=0, startLeft=2, moved=0;
+function px(e){ return e.touches ? e.touches[0].clientX : e.clientX; }
+sw.addEventListener('pointerdown', function(e){
+  if(busy) return;
+  dragging=true; moved=0; startX=px(e);
+  startLeft=parseInt(knob.style.left||'2',10);
+  knob.style.transition='none';
+  if(sw.setPointerCapture) sw.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+sw.addEventListener('pointermove', function(e){
+  if(!dragging) return;
+  var dx=px(e)-startX; moved=Math.max(moved,Math.abs(dx));
+  knob.style.left=Math.max(2,Math.min(22,startLeft+dx))+'px';
+});
+function endDrag(){
+  if(!dragging) return; dragging=false; knob.style.transition='left .18s';
+  var cur=parseInt(knob.style.left||'2',10);
+  var wantOn;
+  if(moved<5){ wantOn=!on; }
+  else { wantOn=cur>=12; }
+  if(wantOn===on){ knob.style.left=(on?'22px':'2px'); return; }
+  if(wantOn){ setSwitch(true); enable(); }
+  else { setSwitch(false); disable(); }
+}
+sw.addEventListener('pointerup', endDrag);
+sw.addEventListener('pointercancel', function(){ dragging=false; knob.style.transition='left .18s'; knob.style.left=(on?'22px':'2px'); });
 refresh();
 })();</script>"""
 
@@ -912,7 +996,7 @@ def api_watch():
     rec["watched"] = float(rec.get("watched", 0)) + delta
     rec["duration"] = dur
     rec["finished"] = rec["position"] >= dur * 0.95
-    rec["last"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    rec["last"] = beijing_now().strftime("%Y-%m-%d %H:%M")
     mine[vid] = rec
     wl[me] = mine
     save_watchlog(wl)
@@ -2514,7 +2598,7 @@ def migrate():
 def export_all():
     path = os.path.join(DATA, "video-share-backup.tar.gz")
     _build_backup(path)
-    return send_file(path, as_attachment=True, download_name=f"video-share-backup-{datetime.now().strftime('%Y%m%d')}.tar.gz")
+    return send_file(path, as_attachment=True, download_name=f"video-share-backup-{beijing_now().strftime('%Y%m%d')}.tar.gz")
 
 def _build_backup(path):
     with tarfile.open(path, "w:gz") as tar:
@@ -2540,7 +2624,7 @@ def admin_backup():
             d = os.path.abspath(d)
             try:
                 os.makedirs(d, exist_ok=True)
-                name = f"video-share-backup-{datetime.now().strftime('%Y%m%d-%H%M')}.tar.gz"
+                name = f"video-share-backup-{beijing_now().strftime('%Y%m%d-%H%M')}.tar.gz"
                 path = os.path.join(d, name)
                 _build_backup(path)
                 saved = f"备份好了: {path} ({fmt_size(os.path.getsize(path))})"
@@ -2616,6 +2700,7 @@ if __name__ == "__main__":
     if not cfg.get("secret"):
         cfg["secret"] = app.secret_key
         save_config(cfg)
+    migrate_tz_once()
     app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024
     app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=180)
     app.run(host="0.0.0.0", port=int(cfg.get("port", PORT)), threaded=True)
