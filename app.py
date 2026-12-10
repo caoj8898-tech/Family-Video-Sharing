@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.14 - 自拍视频家庭分享
+视频分享 v1.14.1 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.14"
+    return "v1.14.1"
 
 VERSION = _app_version()
 PORT = 8090
@@ -221,6 +221,30 @@ def convert_mov_to_mp4(path):
         pass
     return None
 
+def ensure_faststart(path):
+    """MP4 加 faststart (moov 移到文件头, 不重新编码, 只是重混).
+    手机直出的 MP4 的 moov 在文件尾, 浏览器要下完大半个文件才能读到时长/开始播,
+    在慢线路上就是"半天打不开". 加了 faststart 后浏览器读完文件头就能开播.
+    成功返回 True (已就地替换), 失败返回 False (保留原文件)."""
+    if not path.lower().endswith(".mp4"):
+        return False
+    out = os.path.splitext(path)[0] + ".faststart.mp4"
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
+                            "-c", "copy", "-movflags", "+faststart", out],
+                           timeout=600, check=False)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            os.replace(out, path)
+            return True
+    except Exception:
+        pass
+    try:
+        if os.path.exists(out):
+            os.remove(out)
+    except Exception:
+        pass
+    return False
+
 def convert_heic_to_jpg(path):
     """HEIC/HEIF 转 JPEG (Pillow + pillow-heif). 成功返回新路径, 失败返回 None."""
     out = os.path.splitext(path)[0] + ".jpg"
@@ -279,6 +303,10 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
             return None, "HEIC 转 JPEG 失败 (服务器缺 Pillow/pillow-heif), 先在手机相册里把这张照片导出成 JPEG 再传。"
         path = new_path
         ext = ".jpg"
+    elif ext == ".mp4":
+        # 手机直出的 MP4 的 moov 在文件尾, 浏览器要下完大半个文件才能开播;
+        # MOV 转出来的已经带 faststart, 这里只处理直接传的 MP4
+        ensure_faststart(path)
     vid = uuid.uuid4().hex[:12]
     fname = vid + ext
     final = os.path.join(VIDEOS_DIR, fname)
@@ -899,7 +927,7 @@ def upload():
         vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
-    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
+    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 自动做 faststart（在线播秒开）；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" required></label>
     <label>标题（不填就用文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
