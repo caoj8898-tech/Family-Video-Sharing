@@ -597,14 +597,25 @@ syncBadge();
 
 # 成员首页的"新视频提醒"卡片: 只在成员首页显示. __PREFIX__ 由 home() 换成实际的 UUID 前缀.
 # 浏览器不支持 Push 就不显示卡片; 点开启会先要通知权限, 再订阅并把订阅发给服务器.
-PUSH_CARD_HTML = """<div class="card" id="pushCard"><b>新视频提醒</b>
+PUSH_CARD_HTML = """<div class="card" id="pushCard"><div id="pushHead" style="display:flex;justify-content:space-between;align-items:center;cursor:pointer"><b>新视频提醒</b><span class="muted small" id="pushHeadState">›</span></div>
+<div id="pushBody" style="display:none">
 <p class="muted small">管理员上传新视频后，你手机主屏幕图标右上角会出现数字（几个新视频没看就是几）。点下面开启，浏览器会问要不要允许通知；要 HTTPS 地址打开才有效。</p>
 <p><button class="btn" id="pushOnBtn" type="button">开启提醒</button> <button class="btn ghost" id="pushOffBtn" type="button" style="display:none">关闭提醒</button></p>
-<p class="muted small" id="pushState"></p></div>
+<p class="muted small" id="pushState"></p></div></div>
 <script>(function(){
 var card=document.getElementById('pushCard');
 if(!card) return;
 var state=document.getElementById('pushState'),on=document.getElementById('pushOnBtn'),off=document.getElementById('pushOffBtn');
+var head=document.getElementById('pushHead'),body=document.getElementById('pushBody'),headState=document.getElementById('pushHeadState');
+var headStatus='›'; // 回缩时标题右边显示的状态, refresh() 里会改成“已开启 ›”或“未开启 ›”
+function setHead(){ if(headState) headState.textContent = (body && body.style.display === 'none') ? headStatus : '收起 ›'; }
+// 平时只显示一行标题, 点一下才展开完整内容; 再点收回去.
+if(head && body){
+  head.addEventListener('click', function(){
+    body.style.display = (body.style.display === 'none') ? '' : 'none';
+    setHead();
+  });
+}
 // 浏览器缺了推送要用的东西, 以前是直接把整张卡藏起来, 用户还以为没这个功能.
 // 现在卡片照样显示, 把缺什么、怎么办写清楚.
 var missing=[];
@@ -614,6 +625,7 @@ if(!('Notification' in window)) missing.push('通知');
 if(missing.length){
   if(on) on.style.display='none';
   if(state) state.textContent='这台手机的浏览器不支持推送提醒（缺：'+missing.join('、')+'），所以桌面角标也不会出现。试试用 Chrome 打开这个地址，登录你的账号，再来这里点开启提醒。';
+  headStatus='不支持 ›'; setHead();
   return;
 }
 function say(t){if(state)state.textContent=t;}
@@ -631,7 +643,7 @@ function getReg(){
   }catch(e){p=Promise.reject(e);}
   return withTimeout(p,10000,'等 Service Worker 超时');
 }
-function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';say('提醒已开启：上传新视频后图标上会出现数字。');}else{on.style.display='';off.style.display='none';say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'');}}).catch(function(){});}
+function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub){on.style.display='none';off.style.display='';say('提醒已开启：上传新视频后图标上会出现数字。');headStatus='已开启 ›';}else{on.style.display='';off.style.display='none';say((Notification.permission==='denied')?'通知被拒了：去浏览器设置里允许本站通知，才能开提醒。':'');headStatus='未开启 ›';}setHead();}).catch(function(){});}
 on.onclick=function(){
   say('正在开启…');
   if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来点开启提醒。');return;}
@@ -2098,6 +2110,49 @@ def admin_watchlog():
     <p class="muted small">只有管理员能看到观看日志；家里人互相看不到。</p>"""
     return page("观看日志", body)
 
+# 视频管理底部的“一键保存可见”: 把每行可见范围的勾选状态一次发给服务器, 全部保存.
+# 每行自己的“保存可见范围”还在, 只保存那一个视频; 这个是全部一起保存. __PREFIX__ 由 admin_videos() 换成实际的 UUID 前缀.
+SAVE_ALL_VIS_JS = """<script>
+function saveAllVis(){
+  var data = {};
+  document.querySelectorAll('form').forEach(function(f){
+    var act = f.querySelector('input[name="action"]');
+    if(!act || act.value !== 'visibility') return;
+    var idEl = f.querySelector('input[name="id"]');
+    if(!idEl) return;
+    var want = [];
+    f.querySelectorAll('input[name="vis"]:checked').forEach(function(c){ want.push(c.value); });
+    data[idEl.value] = want;
+  });
+  fetch('__PREFIX__/admin/videos/visibility-all', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data), credentials:'same-origin'})
+    .then(function(r){ return r.json(); })
+    .then(function(j){ alert(j && j.ok ? '全部视频的可见范围已保存。' : '保存失败，再试一次。'); })
+    .catch(function(){ alert('保存失败，再试一次。'); });
+}
+</script>"""
+
+@app.route("/admin/videos/visibility-all", methods=["POST"])
+@admin_required
+def admin_videos_visibility_all():
+    # 一键保存全部视频的可见范围: 前端把每行勾选状态一次发过来.
+    # 不在 JSON 里的视频不动; 名字只认现有成员, 勾了已删的人不算.
+    try:
+        d = request.get_json(force=True)
+    except Exception:
+        return jsonify({"ok": False}), 400
+    if not isinstance(d, dict):
+        return jsonify({"ok": False}), 400
+    names = set(member_names())
+    vs = load_videos()
+    by_id = {v["id"]: v for v in vs}
+    for vid, want in d.items():
+        v = by_id.get(vid)
+        if v is None or not isinstance(want, list):
+            continue
+        v["visible_to"] = [x for x in want if x in names]
+    save_videos(vs)
+    return jsonify({"ok": True})
+
 @app.route("/admin/videos", methods=["GET", "POST"])
 @admin_required
 def admin_videos():
@@ -2154,7 +2209,7 @@ def admin_videos():
         <div class="vrow-act"><a class="btn small ghost" href="/play/{v['id']}">播放</a>
         <form method="post" class="inline" onsubmit="return confirm('确定删除这个视频吗？家里人就看不到了。')"><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="{v['id']}"><button class="btn small danger">删除</button></form></div></div>"""
     _opts = "".join(f'<option value="{x}">' for x in load_tags())
-    body = f"<a class=\"back\" href=\"/admin\">← 回管理</a><h1>视频管理</h1>{rows or '<p class=\"muted\">还没有视频。</p>'}<datalist id=\"taglist\">{_opts}</datalist><p><a class=\"btn\" href=\"/upload\">上传视频</a></p>"
+    body = f"<a class=\"back\" href=\"/admin\">← 回管理</a><h1>视频管理</h1>{rows or '<p class=\"muted\">还没有视频。</p>'}<datalist id=\"taglist\">{_opts}</datalist><p><button class=\"btn\" type=\"button\" onclick=\"saveAllVis()\">一键保存可见</button> <a class=\"btn\" href=\"/upload\">上传视频</a></p>" + SAVE_ALL_VIS_JS.replace("__PREFIX__", secret_prefix())
     return page("视频管理", body)
 
 @app.route("/admin/settings", methods=["GET", "POST"])
