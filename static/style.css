@@ -3,10 +3,13 @@
 html[data-theme="light"]{--bg:#f3f4f6;--surface:#ffffff;--surface2:#ffffff;--text:#111827;--muted:#6b7280;--border:#e5e7eb;--input-border:#d1d5db;--link:#2563eb;--brand:#111827;--ghost:#e5e7eb}
 body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
 a{color:var(--link);text-decoration:none}
-.top{position:sticky;top:0;z-index:10;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:12px 16px;background:var(--surface2);border-bottom:1px solid var(--border)}
-.brand{color:var(--brand);font-weight:800;font-size:18px;white-space:nowrap;flex-shrink:0}
-.top nav{display:flex;align-items:center;flex-wrap:wrap;justify-content:flex-end}
-.top nav a{margin-left:12px;font-size:14px;white-space:nowrap}
+.top{position:sticky;top:0;z-index:10;display:flex;justify-content:space-between;align-items:center;padding:12px 16px;background:var(--surface2);border-bottom:1px solid var(--border)}
+.brand{color:var(--brand);font-weight:800;font-size:18px;white-space:nowrap;position:absolute;left:50%;transform:translateX(-50%)}
+.menu-btn{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:8px;padding:3px 10px;font-size:17px;line-height:1.4;cursor:pointer}
+.navmenu{position:absolute;top:calc(100% + 6px);left:10px;z-index:20;min-width:180px;background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.navmenu a{display:block;padding:13px 16px;color:var(--text);font-size:15px;border-bottom:1px solid var(--border)}
+.navmenu a:last-child{border-bottom:0}
+.navmenu a[href="/logout"]{color:#fca5a5}
 .theme-btn{background:transparent;border:1px solid var(--border);color:var(--text);border-radius:8px;padding:3px 10px;font-size:17px;line-height:1.4;cursor:pointer;margin-left:10px}
 .wrap{max-width:960px;margin:0 auto;padding:16px}
 footer{text-align:center;color:var(--muted);font-size:12px;padding:24px 0 32px}
@@ -26,6 +29,13 @@ input[type=checkbox]{width:auto}
 .tag.ex{background:#b91c1c}
 html[data-theme="light"] .tag{background:#dbeafe;color:#1d4ed8}
 html[data-theme="light"] .tag.ex{background:#fee2e2;color:#b91c1c}
+/* 成员可见: 用户名是蓝色长方条, 选中亮蓝带圈, 没选中深蓝 */
+.mtabs{display:flex;gap:10px;flex-wrap:wrap;margin:12px 0}
+.mtab{background:#1e3a8a;color:#dbeafe;border-radius:8px;padding:10px 20px;font-size:15px;font-weight:700}
+.mtab.on{background:#2563eb;color:#fff;box-shadow:0 0 0 2px #60a5fa}
+/* 标签详情: 现在哪个标签 → 目标标签 */
+.move{display:flex;align-items:center;gap:6px;margin:6px 0;flex-wrap:wrap}
+.move .arr{color:var(--link);font-weight:700}
 .sec{margin-bottom:22px}
 .sec-h{display:flex;justify-content:space-between;align-items:baseline;margin:0 0 10px}
 .sec-h h2{font-size:18px;margin:0}
@@ -79,4 +89,4 @@ video{width:100%;border-radius:10px;background:#000;max-height:60vh}
 .inline{display:inline}.inline input{width:220px;padding:6px 8px;font-size:13px}.inline input[type=checkbox]{width:auto;padding:0}
 .steps li{margin:8px 0;line-height:1.6}
 code{background:var(--surface2);padding:2px 6px;border-radius:6px}
-@media(max-width:640px){.vrow{flex-direction:column}.vrow img{width:100%}.inline input{width:100%}.inline input[type=checkbox]{width:auto}.top nav a{margin-left:8px}}
+@media(max-width:640px){.vrow{flex-direction:column}.vrow img{width:100%}.inline input{width:100%}.inline input[type=checkbox]{width:auto}}

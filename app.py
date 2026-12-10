@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.17.3 - 自拍视频家庭分享
+视频分享 v1.18 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
 """
 import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64
 from datetime import datetime, timedelta
+from urllib.parse import quote as urlquote
 from flask import Flask, request, session, redirect, url_for, send_file, send_from_directory, jsonify, render_template_string, abort
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -29,7 +30,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.17.3"
+    return "v1.18"
 
 VERSION = _app_version()
 PORT = 8090
@@ -148,6 +149,11 @@ def save_videos(v):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(v, f, ensure_ascii=False, indent=2)
     os.replace(tmp, VIDEOS_JSON)
+
+def newest_first(vs):
+    # 按上传时间倒序 (最新在前); 同一分钟内按原来顺序的后者 (后传的) 在前.
+    # created 是 "YYYY-MM-DD HH:MM" 字符串, 字典序就是时间序.
+    return [v for _, v in sorted(enumerate(vs), key=lambda p: (p[1].get("created", ""), p[0]), reverse=True)]
 
 def fmt_size(n):
     n = int(n)
@@ -533,13 +539,14 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>{{ title }} - {{ site_name }}</title>
 <script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=6&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
 <link rel="stylesheet" href="/static/style.css"></head>
-<body><header class="top"><a class="brand" href="/">▶ {{ site_name }}</a>
-<nav>{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}
-{% if is_login %}<a href="/logout">退出</a>{% endif %}<button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button></nav></header>
+<body><header class="top"><button class="menu-btn" id="menuBtn" type="button" onclick="toggleMenu(event)" aria-label="菜单">☰</button><a class="brand" href="/">▶ {{ site_name }}</a><button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button>
+<nav class="navmenu" id="navMenu" style="display:none">{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}{% if is_login %}<a href="/logout">退出</a>{% endif %}</nav></header>
 <main class="wrap">{{ body|safe }}</main>
 <footer>{{ site_name }} {{ version }} · 仅家人可见 · 视频存在个人服务器上</footer>
 <script>
 function applyThemeLabel(){var b=document.getElementById('themeBtn');if(!b)return;var t=document.documentElement.getAttribute('data-theme');b.textContent=(t==='light')?'\u263d':'\u2600';b.title=(t==='light')?'切到晚上模式':'切到白天模式';b.setAttribute('aria-label',b.title);var m=document.getElementById('themeColor');if(m)m.setAttribute('content',t==='light'?'#f3f4f6':'#111827');}
+function toggleMenu(e){if(e)e.stopPropagation();var m=document.getElementById('navMenu');if(!m)return;m.style.display=(m.style.display==='block')?'none':'block';}
+document.addEventListener('click',function(e){var m=document.getElementById('navMenu');var b=document.getElementById('menuBtn');if(m&&m.style.display==='block'&&e.target!==m&&!m.contains(e.target)&&e.target!==b&&!(b&&b.contains(e.target))){m.style.display='none';}});
 function toggleTheme(){var t=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',t);try{localStorage.setItem('fv-theme',t);}catch(e){}applyThemeLabel();}
 function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Date().getHours();document.documentElement.setAttribute('data-theme',(h>=6&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
 applyThemeLabel();setInterval(autoTheme,600000);
@@ -1541,22 +1548,70 @@ def admin_tags():
                 return redirect("/admin/tags")
     from collections import Counter
     counts = Counter(v.get("tag", GENERAL_TAG) for v in load_videos())
-    rows = ""
+    rows = f"""<div class="vrow"><div><b>大类</b><br><span class="muted">{counts.get(GENERAL_TAG, 0)} 个视频</span></div>
+        <div class="vrow-act"><a href="/admin/tags/detail?tag={urlquote(GENERAL_TAG, safe='')}">管理视频 ›</a></div></div>"""
     for tg in tags:
         rows += f"""<div class="vrow"><div><b>{tg}</b><br><span class="muted">{counts.get(tg, 0)} 个视频</span></div>
+        <div class="vrow-act"><a href="/admin/tags/detail?tag={urlquote(tg, safe='')}">管理视频 ›</a>
         <form method="post"><input type="hidden" name="action" value="del"><input type="hidden" name="name" value="{tg}">
-        <button class="btn small danger">删除</button></form></div>"""
-    if not rows:
-        rows = '<div class="empty">还没有自己建的标签，在下面输入名字建一个。</div>'
+        <button class="btn small danger">删除</button></form></div></div>"""
+    if not tags:
+        rows += '<div class="empty">还没有自己建的标签，在下面输入名字建一个。</div>'
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>标签管理</h1>
-    <p class="muted">标签是你自己建的，上传时填标签名字就能归到这个分类；没填标签的视频都归到“大类”，显示在首页最上面。</p>
+    <p class="muted">标签是你自己建的，上传时填标签名字就能归到这个分类；没填标签的视频都归到“大类”，显示在首页最上面。点“管理视频”进去，勾选视频就能改分组。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
-    <p class="muted">大类：{counts.get(GENERAL_TAG, 0)} 个视频</p>
     {rows}
     <div class="card"><form method="post"><input type="hidden" name="action" value="add">
     <label>新建标签<input name="name" placeholder="比如：2026 春节" maxlength="20"></label>
     <button class="btn big">建立标签</button></form></div>"""
     return page("标签管理", body)
+
+@app.route("/admin/tags/detail", methods=["GET", "POST"])
+@admin_required
+def admin_tag_detail():
+    # 点进一个标签, 勾选视频改分组: 大类没分组的勾进来, 别的标签的勾过来, 已在这个标签里的取消勾选就回大类.
+    cfg = load_config()
+    tags = cfg.get("tags", [])
+    name = (request.args.get("tag") or "").strip()
+    if name != GENERAL_TAG and name not in tags:
+        return redirect("/admin/tags")
+    vs = load_videos()
+    if request.method == "POST":
+        want = set(request.form.getlist("vid"))
+        for v in vs:
+            if v["id"] in want:
+                v["tag"] = name
+            elif v.get("tag", GENERAL_TAG) == name:
+                v["tag"] = GENERAL_TAG
+        save_videos(vs)
+        return redirect("/admin/tags/detail?tag=" + urlquote(name, safe=""))
+    vs = newest_first(vs)
+    in_tag = [v for v in vs if v.get("tag", GENERAL_TAG) == name]
+    ungrouped = [v for v in vs if v.get("tag", GENERAL_TAG) == GENERAL_TAG] if name != GENERAL_TAG else []
+    other = [v for v in vs if v.get("tag", GENERAL_TAG) not in (GENERAL_TAG, name)]
+    def row(v, label=None, checked=False, move=False):
+        _mv = f'<div class="move"><span class="tag">{v.get("tag", GENERAL_TAG)}</span><span class="arr">→</span><span class="tag">{name}</span></div>' if move else ""
+        _box = f'<label class="check"><input type="checkbox" name="vid" value="{v["id"]}" {"checked" if checked else ""}> {label}</label>' if label else '<span class="muted small">已在大类里</span>'
+        return f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))}</span>{_mv}{_box}</div></div>"""
+    secs = ""
+    if name != GENERAL_TAG:
+        if ungrouped:
+            secs += "<h2>大类（未分组）</h2>" + "".join(row(v, f"加到“{name}”") for v in ungrouped)
+        if other:
+            secs += "<h2>已分组的视频，改分组</h2>" + "".join(row(v, f"移到“{name}”", move=True) for v in other)
+        if in_tag:
+            secs += f"<h2>已在“{name}”里</h2>" + "".join(row(v, f"留在“{name}”", checked=True) for v in in_tag)
+    else:
+        if other:
+            secs += "<h2>已分组的视频</h2>" + "".join(row(v, "移到大类", move=True) for v in other)
+        if in_tag:
+            secs += "<h2>已在大类里</h2>" + "".join(row(v) for v in in_tag)
+    if not secs:
+        secs = '<div class="empty">还没有视频。</div>'
+    body = f"""<a class="back" href="/admin/tags">← 回标签管理</a><h1>标签：{name}</h1>
+    <p class="muted">勾选的视频归到“{name}”；取消勾选的回到大类。保存立即生效。</p>
+    <form method="post">{secs}<p><button class="btn big">保存</button></p></form>"""
+    return page(f"标签：{name}", body)
 
 BAD_NAME_CHARS = set("\"'<>|")
 
@@ -1688,7 +1743,7 @@ def admin_visibility():
     if not names:
         return page("成员可见", """<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
         <div class="empty">还没加成员。先去 <a href="/admin/members">成员管理</a> 加人，加好再回来调每人能看哪些视频。</div>""")
-    tabs = " · ".join(f'<a href="/admin/visibility?user={n}"><b>{n}</b></a>' if n == cur else f'<a href="/admin/visibility?user={n}">{n}</a>' for n in names)
+    tabs = "".join(f'<a class="mtab on" href="/admin/visibility?user={n}">{n}</a>' if n == cur else f'<a class="mtab" href="/admin/visibility?user={n}">{n}</a>' for n in names)
     mine = sum(1 for v in vs if cur in (v.get("visible_to") or []))
     rows = ""
     for v in vs:
@@ -1698,7 +1753,7 @@ def admin_visibility():
         rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">能看：{_who}</span></div><div class="vrow-act"><label class="check"><input type="checkbox" name="vid" value="{v['id']}" {chk}> 能看</label></div></div>"""
     body = f"""<a class="back" href="/admin">← 回管理</a><h1>成员可见</h1>
     <p class="muted">看每个人能看哪些视频，随时勾选调整，保存立即生效。不勾的视频谁都看不见；勾了谁，就只有被勾的人能看。</p>
-    <p>{tabs}</p>
+    <div class="mtabs">{tabs}</div>
     <p class="muted">{cur} 现在能看 {mine} 个视频。</p>
     <form method="post"><input type="hidden" name="member" value="{cur}">
     <p><button type="button" class="btn small ghost" onclick="document.querySelectorAll('input[name=vid]').forEach(c=>c.checked=true)">全选</button></p>
@@ -1750,10 +1805,11 @@ def admin_videos():
         return redirect("/admin/videos")
     _names = member_names()
     rows = ""
-    for v in load_videos():
+    for v in newest_first(load_videos()):
         _vt = v.get("visible_to") or []
+        _up = (" · 上传 " + v["created"][5:]) if v.get("created") else ""
         _boxes = "".join(f'<label class="check"><input type="checkbox" name="vis" value="{n}" {"checked" if n in _vt else ""}> {n}</label>' for n in _names) or '<span class="muted small">还没加成员</span>'
-        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · 能看：{vis_label(v)}</span>
+        rows += f"""<div class="vrow"><img src="/thumb/{v['id']}"><div><span class="tag">{v.get('tag', GENERAL_TAG)}</span><b>{v['title']}</b>{ex_badge(v)}<br><span class="muted">{fmt_dur(v.get('duration'))} · {fmt_size(v.get('size',0))} · 能看：{vis_label(v)}{_up}</span>
         <form method="post" class="inline"><input type="hidden" name="action" value="rename"><input type="hidden" name="id" value="{v['id']}">
         <input name="title" value="{v['title']}"><input name="tag" list="taglist" value="{v.get('tag', GENERAL_TAG)}" style="width:110px"><button class="btn small">改名/改标签</button></form>
         <form method="post" class="inline"><input type="hidden" name="action" value="visibility"><input type="hidden" name="id" value="{v['id']}">
