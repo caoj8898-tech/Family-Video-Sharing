@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.17.2 - 自拍视频家庭分享
+视频分享 v1.17.3 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -29,7 +29,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.17.2"
+    return "v1.17.3"
 
 VERSION = _app_version()
 PORT = 8090
@@ -591,17 +591,23 @@ function refresh(){getReg().then(function(reg){return reg.pushManager.getSubscri
 on.onclick=function(){
   say('正在开启…');
   if(Notification.permission==='denied'){say('通知被拒了：去 Chrome 设置 → 网站设置 → 通知，把本站改成允许，再回来点开启提醒。');return;}
+  var done=false;
+  function fail(msg){if(!done){done=true;say(msg);}}
+  // 整个流程 15 秒没完成就报超时: 有些安卓 Chrome 上 requestPermission() 弹不出窗口也不返回, 不能一直卡在“正在开启…”
+  var timer=setTimeout(function(){fail('开启超时：浏览器没弹出允许通知的窗口。点 Chrome 地址栏左边的锁图标 → 网站设置 → 通知，改成允许，再回来点开启提醒。');},15000);
   var p;
-  try{p=Notification.requestPermission();}catch(e){say('开启失败：'+e);return;}
-  Promise.resolve(p).then(function(perm){
-    if(perm!=='granted'){say('没允许通知，开不了提醒。');return;}
+  try{p=Notification.requestPermission();}catch(e){clearTimeout(timer);say('开启失败：'+e);return;}
+  // 允许通知这一步也加 8 秒超时, 弹不出窗口就别死等
+  Promise.race([Promise.resolve(p),new Promise(function(_,rej){setTimeout(function(){rej(new Error('等允许通知超时'));},8000);})]).then(function(perm){
+    if(done)return;
+    if(perm!=='granted'){clearTimeout(timer);say('没允许通知，开不了提醒。');return;}
     return fetch("__PREFIX__/push/key").then(function(r){return r.json();}).then(function(d){
-      if(!d.publicKey){say('服务器还没生成推送密钥，稍后再试。');return;}
+      if(!d.publicKey){clearTimeout(timer);say('服务器还没生成推送密钥，稍后再试。');return;}
       return getReg().then(function(reg){return reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(d.publicKey)});}).then(function(sub){
         return fetch("__PREFIX__/push/subscribe",{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({subscription:sub})});
-      }).then(function(){say('提醒已开启。');refresh();});
+      }).then(function(){clearTimeout(timer);say('提醒已开启。');refresh();});
     });
-  }).catch(function(e){say('开启失败：'+(e&&e.message?e.message:e)+'。试试刷新页面再点一次。');});
+  }).catch(function(e){clearTimeout(timer);var m=(e&&e.message?e.message:String(e));if(/push service|Registration failed/i.test(m)){fail('这台手机连不上 Google 推送服务（华为手机没有谷歌服务），推送开不了，刷新也没用。家里人打开 APP 就能看到新视频，不用等推送。');}else{fail('开启失败：'+m+'。试试刷新页面再点一次。');}});
 };
 off.onclick=function(){getReg().then(function(reg){return reg.pushManager.getSubscription();}).then(function(sub){if(sub)return sub.unsubscribe();}).then(function(){return fetch("__PREFIX__/push/unsubscribe",{method:'POST'});}).then(function(){refresh();if('clearAppBadge' in navigator)navigator.clearAppBadge().catch(function(){});}).catch(function(){say('关闭失败，刷新页面再试。');});};
 refresh();
