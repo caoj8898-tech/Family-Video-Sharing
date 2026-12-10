@@ -57,15 +57,15 @@ video{width:100%;border-radius:10px;background:#000;max-height:60vh}
 .player.hide-ui .pbtn,.player.hide-ui .pcenter,.player.hide-ui .pbar{opacity:0;pointer-events:none}
 .player .pbtn,.player .pcenter,.player .pbar{transition:opacity .3s}
 /* 全屏: 占满屏幕; 竖屏手机上把播放器旋转 90 度, 强制当横屏用 (方向锁开了也能横).
-   注意 transform 顺序: 先 translate 居中 (在未旋转坐标系里), 再 rotate 绕中心转;
-   写成 rotate 在前、translate 在后 (CSS 从右往左算), 否则旋转后平移方向会错、画面不居中 */
+   transform 顺序是 translate(-50%,-50%) rotate(90deg) (CSS 从右往左算: 先转、再平移),
+   这样转完的画面正好铺满整个竖屏、居中; 反过来写会把画面推出屏幕外 (黑屏、只剩声音) */
 .player:fullscreen{aspect-ratio:auto;width:100%;height:100%;border-radius:0}
 .player:fullscreen video{width:100%;height:100%}
-.player.fs-rot{width:100vh;height:100vw;position:fixed;top:50%;left:50%;transform:rotate(90deg) translate(-50%,-50%);transform-origin:center center;border-radius:0;z-index:9999}
+.player.fs-rot{width:100vh;height:100vw;position:fixed;top:50%;left:50%;transform:translate(-50%,-50%) rotate(90deg);border-radius:0;z-index:9999}
 .player.fs-rot video{width:100%;height:100%}
 /* 不支持全屏 API 的浏览器: 纯 CSS 假全屏 (同样强制横屏) */
 .player.fs-fake{position:fixed;inset:0;width:100%;height:100%;border-radius:0;z-index:9999;aspect-ratio:auto}
-.player.fs-fake.fs-rot{width:100vh;height:100vw;top:50%;left:50%;transform:rotate(90deg) translate(-50%,-50%);transform-origin:center center}
+.player.fs-fake.fs-rot{width:100vh;height:100vw;inset:auto;top:50%;left:50%;transform:translate(-50%,-50%) rotate(90deg)}
 .player.fs-fake video{width:100%;height:100%}
 .back{display:inline-block;margin-bottom:12px}
 .empty{background:var(--surface);border:1px dashed var(--border);border-radius:12px;padding:28px;text-align:center;color:var(--muted)}
