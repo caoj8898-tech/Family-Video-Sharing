@@ -387,17 +387,29 @@ def ensure_faststart(path):
     """MP4 加 faststart (moov 移到文件头, 不重新编码, 只是重混).
     手机直出的 MP4 的 moov 在文件尾, 浏览器要下完大半个文件才能读到时长/开始播,
     在慢线路上就是"半天打不开". 加了 faststart 后浏览器读完文件头就能开播.
-    成功返回 True (已就地替换), 失败返回 False (保留原文件)."""
+    只保留视频+音频流 (丢掉 data 数据流, 浏览器也播不了它); 重混前后核对时长,
+    时长变了 (比如某些下载文件重混后时长减半) 就丢弃重混结果、保留原文件,
+    保证处理绝不改变视频时长. 成功返回 True (已就地替换), 失败返回 False (保留原文件)."""
     if not path.lower().endswith(".mp4"):
         return False
     out = os.path.splitext(path)[0] + ".faststart.mp4"
+    dur_in = probe(path)
     try:
         r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
-                            "-c", "copy", "-movflags", "+faststart", out],
+                            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                            "-movflags", "+faststart", out],
                            timeout=600, check=False)
         if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
-            os.replace(out, path)
-            return True
+            dur_out = probe(out)
+            # 时长对得上才用重混后的; 对不上就保留原文件 (原文件时长才是对的)
+            if dur_out > 0 and (dur_in == 0 or abs(dur_out - dur_in) <= max(2, dur_in * 0.01)):
+                os.replace(out, path)
+                return True
+            try:
+                os.remove(out)
+            except Exception:
+                pass
+            return False
     except Exception:
         pass
     try:
@@ -1971,6 +1983,18 @@ def upload():
         var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
             bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
         btn.disabled = true; prog.style.display = 'block';
+        var wakeLock = null;
+        function keepAwake(){{
+          try{{
+            if(navigator.wakeLock && navigator.wakeLock.request){{
+              navigator.wakeLock.request('screen').then(function(wl){{ wakeLock = wl; }}).catch(function(){{}});
+            }}
+          }}catch(e){{}}
+        }}
+        function releaseAwake(){{
+          try{{ if(wakeLock){{ wakeLock.release(); wakeLock = null; }} }}catch(e){{}}
+        }}
+        keepAwake();
         var prefix = location.pathname.replace(/\\/+$/, '').replace(/\\/upload$/, '');
         var CHUNK = 5*1024*1024;
         var tag = document.getElementById('uptag').value;
@@ -2019,6 +2043,7 @@ def upload():
           (function(f){{ seq = seq.then(function(){{ return uploadOne(files[f], f, files.length); }}); }})(f);
         }}
         seq.then(function(){{
+          releaseAwake();
           if(failed === 0){{
             if(files.length === 1 && firstUrl){{ location.href = firstUrl; }}
             else {{ txt.textContent = '全部传完：' + done + ' 个成功。正在回首页…'; setTimeout(function(){{ location.href = prefix + '/'; }}, 800); }}
@@ -2028,6 +2053,7 @@ def upload():
             if(done > 0) setTimeout(function(){{ location.href = prefix + '/'; }}, 2000);
           }}
         }}).catch(function(e){{
+          releaseAwake();
           txt.textContent = '上传失败：' + e.message + '，请重试（网络断了可以重新点开始上传）。'; btn.disabled = false;
         }});
       }});
