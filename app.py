@@ -2450,18 +2450,19 @@ def upload_complete():
             return jsonify({"ok": False, "error": f"分片不完整，还差 {total - len(idxs)} 片，请把缺的片传完再点完成。"}), 400
     elif idxs != list(range(len(idxs))):
         return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
+    # 先拼到临时区的草稿文件 (在会话目录里, 不进视频目录), 验完时长、对上了才挪进视频目录.
+    # 顺序就是: 核对时长 -> 时长不对不拼视频 -> 直到完整再拼. 验不过的草稿直接删掉, 分片会话留着续传.
     vid = uuid.uuid4().hex[:12]
-    tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
+    scratch = os.path.join(d, "assembled" + ext)
     try:
-        with open(tmp_path, "wb") as out:
+        with open(scratch, "wb") as out:
             for i in sorted(idxs):
                 with open(os.path.join(d, f"{i}.part"), "rb") as pf:
                     shutil.copyfileobj(pf, out)
     except Exception as e:
         return jsonify({"ok": False, "error": f"拼文件失败: {e}"}), 500
-    # 拼完先验总时长 (v1.39): 浏览器报的原视频时长 vs 拼出来的文件实测时长.
-    # 对不上就是没传全 -- 片大小对也可能是内容坏了, 光验大小拦不住. 验不过就删掉拼出来的半截文件,
-    # 但会话留着 (不删 data/tmp/<uid>/), 客户端收到 duration_short / duration_unreadable 会自动续传.
+    # 在草稿上验总时长 (v1.39): 浏览器报的原视频时长 vs 拼出来的文件实测时长.
+    # 对不上就是没传全 -- 片大小对也可能是内容坏了, 光验大小拦不住.
     # 期望时长优先用这次 complete 请求里带的 (客户端最新读到的, 能纠正 start 时写错的值), 没有再用 meta 里的.
     expected = 0
     try:
@@ -2474,10 +2475,10 @@ def upload_complete():
         except Exception:
             expected = 0
     if expected > 0:
-        got = _probe_seconds(tmp_path)
+        got = _probe_seconds(scratch)
         if got is None:
             try:
-                os.remove(tmp_path)
+                os.remove(scratch)
             except Exception:
                 pass
             return jsonify({"ok": False, "code": "duration_unreadable", "expected": expected, "got": 0,
@@ -2485,12 +2486,17 @@ def upload_complete():
         tol = max(2.0, expected * 0.02)
         if got < expected - tol:
             try:
-                os.remove(tmp_path)
+                os.remove(scratch)
             except Exception:
                 pass
             return jsonify({"ok": False, "code": "duration_short", "expected": expected, "got": got,
                             "error": f"视频不完整：传上来的只有 {got:.0f} 秒，原视频 {expected:.0f} 秒，正在自动续传。"}), 400
-    # 验通过了再删会话
+    # 时长对上了, 才把草稿挪进视频目录、删会话, 再走转码/建记录
+    tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
+    try:
+        shutil.move(scratch, tmp_path)
+    except Exception as e:
+        return jsonify({"ok": False, "error": f"保存文件失败: {e}"}), 500
     shutil.rmtree(d, ignore_errors=True)
     vid2, err = process_upload_file(tmp_path, filename,
                                     request.form.get("title", "").strip(),
