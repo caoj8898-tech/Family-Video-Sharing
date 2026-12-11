@@ -262,8 +262,9 @@ do_upgrade() {
     rm -rf "$tmp"
 }
 
-# 一键加速未加速视频 (v1.15.2): 给已有 MP4 补 faststart (moov 移文件头), 不用重新传
-# 检测用 MP4 box 解析 (按顶层 box 顺序看 moov 是否在 mdat 前面), 不用字符串搜索,
+# 一键加速/修复视频: 给已有 MP4 补 faststart (moov 移文件头), 不用重新传;
+# 下载的那种分片式 MP4 (顶层有 moof 片段盒子, 播放器时长显示错) 也一并拼成普通 MP4.
+# 检测用 MP4 box 解析 (扫顶层 box), 不用字符串搜索,
 # 避免 moov 字样出现在视频数据里造成误判 (之前传的视频被误判成已加速)
 do_faststart_all() {
     local dir="$APP_DIR/data/videos" n=0 fixed=0 already=0 fail=0 f
@@ -274,18 +275,23 @@ do_faststart_all() {
         if python3 - "$f" <<'PYEOF' 2>/dev/null
 import struct, sys
 path = sys.argv[1]
+# 退出码 0 = 已经正常 (moov 在 mdat 前面且不是分片式), 1 = 需要修复
 try:
+    moov_first = False
+    seen_mdat = False
     with open(path, "rb") as fp:
-        while True:
+        for _ in range(100000):
             hdr = fp.read(8)
             if len(hdr) < 8:
-                sys.exit(1)
+                break
             size = struct.unpack(">I", hdr[0:4])[0]
             typ = hdr[4:8]
-            if typ == b"moov":
-                sys.exit(0)
-            if typ == b"mdat":
+            if typ == b"moof":
                 sys.exit(1)
+            if typ == b"moov" and not seen_mdat:
+                moov_first = True
+            if typ == b"mdat":
+                seen_mdat = True
             if size == 1:
                 ext = fp.read(8)
                 if len(ext) < 8:
@@ -293,29 +299,32 @@ try:
                 size = struct.unpack(">Q", ext)[0]
                 hlen = 16
             elif size == 0:
-                sys.exit(1)
+                break
             else:
                 hlen = 8
             if size < hlen:
                 sys.exit(1)
             fp.seek(size - hlen, 1)
+    sys.exit(0 if moov_first else 1)
+except SystemExit:
+    raise
 except Exception:
     sys.exit(1)
 PYEOF
         then
             already=$((already+1))
         else
-            if ffmpeg -y -v error -i "$f" -c copy -movflags +faststart "$f.faststart.mp4" 2>/dev/null && [ -s "$f.faststart.mp4" ]; then
+            if ffmpeg -y -v error -i "$f" -map 0:v? -map 0:a? -c copy -movflags +faststart "$f.faststart.mp4" 2>/dev/null && [ -s "$f.faststart.mp4" ]; then
                 mv -f "$f.faststart.mp4" "$f"
                 fixed=$((fixed+1))
             else
                 rm -f "$f.faststart.mp4"
                 fail=$((fail+1))
-                say "加速失败: $(basename "$f")"
+                say "修复失败: $(basename "$f")"
             fi
         fi
     done
-    say "共 $n 个 MP4: 已加速 $already 个, 本次加速 $fixed 个, 失败 $fail 个"
+    say "共 $n 个 MP4: 已正常 $already 个, 本次修复 $fixed 个, 失败 $fail 个"
 }
 
 do_uninstall() {
@@ -519,7 +528,7 @@ while true; do
     say "== 视频分享 $(cur_ver) =="
     say "1) 查看状态"
     say "2) 重启服务"
-    say "3) 一键加速未加速视频"
+    say "3) 一键加速/修复视频"
     say "4) 查看/改变登陆地址"
     say "5) 隧道管理"
     say "6) 备份数据"

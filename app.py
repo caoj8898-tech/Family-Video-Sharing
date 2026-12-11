@@ -6,7 +6,7 @@ DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
 """
-import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64
+import os, io, json, hashlib, tarfile, shutil, subprocess, time, uuid, re, threading, base64, struct
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote as urlquote
 from flask import Flask, request, session, redirect, url_for, send_file, send_from_directory, jsonify, render_template_string, abort
@@ -384,6 +384,64 @@ def convert_mov_to_mp4(path):
     return None
 
 
+def is_fragmented_mp4(path):
+    """是不是分片式 MP4 (下载工具常见的流媒体格式, 顶层有 moof 片段盒子).
+    这种文件播放器会把时长估错 (25 分钟显示成 51 分钟), 拖进度也不准.
+    只扫顶层盒子头并跳过盒子内容, 不读视频数据, 很快. 出错就当普通文件处理."""
+    try:
+        with open(path, "rb") as fp:
+            for _ in range(100000):
+                hdr = fp.read(8)
+                if len(hdr) < 8:
+                    return False
+                size = struct.unpack(">I", hdr[0:4])[0]
+                typ = hdr[4:8]
+                if typ == b"moof":
+                    return True
+                hlen = 8
+                if size == 1:
+                    ext = fp.read(8)
+                    if len(ext) < 8:
+                        return False
+                    size = struct.unpack(">Q", ext)[0]
+                    hlen = 16
+                elif size == 0:
+                    return False
+                if size < hlen:
+                    return False
+                fp.seek(size - hlen, 1)
+    except Exception:
+        return False
+    return False
+
+def defragment_mp4(path):
+    """分片式 MP4 拼成普通 MP4 (只换包装, 音视频流原样复制, 不重新编码).
+    成功返回新路径, 失败/时长对不上返回 None (保留原文件)."""
+    out = os.path.splitext(path)[0] + ".defrag.mp4"
+    try:
+        before = probe(path)
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
+                            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                            "-movflags", "+faststart", out],
+                           timeout=600, check=False)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0 \
+                and not is_fragmented_mp4(out):
+            after = probe(out)
+            if before <= 0 or abs(after - before) <= max(2, before * 0.01):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+                return out
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return None
+
+
 def convert_heic_to_jpg(path):
     """HEIC/HEIF 转 JPEG (Pillow + pillow-heif). 成功返回新路径, 失败返回 None."""
     out = os.path.splitext(path)[0] + ".jpg"
@@ -442,8 +500,12 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
             return None, "HEIC 转 JPEG 失败 (服务器缺 Pillow/pillow-heif), 先在手机相册里把这张照片导出成 JPEG 再传。"
         path = new_path
         ext = ".jpg"
-    # MP4 按分片上传第一版 (v1.14) 原样保存, 不重混、不转码, 上传什么样存什么样.
-    # 需要 faststart 加速时, 管理员自己跑 fv 菜单 3 手动处理已有视频.
+    elif ext == ".mp4" and is_fragmented_mp4(path):
+        # 下载的那种分片式 MP4: 拼成普通 MP4 再存, 不然播放器时长显示错、拖进度不准.
+        # 普通 MP4 按分片上传第一版 (v1.14) 原样保存, 不重混、不转码.
+        new_path = defragment_mp4(path)
+        if new_path:
+            path = new_path
     vid = uuid.uuid4().hex[:12]
     fname = vid + ext
     final = os.path.join(VIDEOS_DIR, fname)
@@ -1926,7 +1988,7 @@ def upload():
         vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
-    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 原样保存；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
+    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；普通 MP4 原样保存，下载的那种分片式 MP4 自动拼成普通格式（时长才显示对）；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件（可一次选多个，批量传）<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" multiple required></label>
     <label>标题（只传一个文件时用，不填就用文件名；传多个时每个文件都用自己的文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
