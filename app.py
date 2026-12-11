@@ -383,41 +383,6 @@ def convert_mov_to_mp4(path):
         pass
     return None
 
-def ensure_faststart(path):
-    """MP4 加 faststart (moov 移到文件头, 不重新编码, 只是重混).
-    手机直出的 MP4 的 moov 在文件尾, 浏览器要下完大半个文件才能读到时长/开始播,
-    在慢线路上就是"半天打不开". 加了 faststart 后浏览器读完文件头就能开播.
-    只保留视频+音频流 (丢掉 data 数据流, 浏览器也播不了它); 重混前后核对时长,
-    时长变了 (比如某些下载文件重混后时长减半) 就丢弃重混结果、保留原文件,
-    保证处理绝不改变视频时长. 成功返回 True (已就地替换), 失败返回 False (保留原文件)."""
-    if not path.lower().endswith(".mp4"):
-        return False
-    out = os.path.splitext(path)[0] + ".faststart.mp4"
-    dur_in = probe(path)
-    try:
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
-                            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
-                            "-movflags", "+faststart", out],
-                           timeout=600, check=False)
-        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
-            dur_out = probe(out)
-            # 时长对得上才用重混后的; 对不上就保留原文件 (原文件时长才是对的)
-            if dur_out > 0 and (dur_in == 0 or abs(dur_out - dur_in) <= max(2, dur_in * 0.01)):
-                os.replace(out, path)
-                return True
-            try:
-                os.remove(out)
-            except Exception:
-                pass
-            return False
-    except Exception:
-        pass
-    try:
-        if os.path.exists(out):
-            os.remove(out)
-    except Exception:
-        pass
-    return False
 
 def convert_heic_to_jpg(path):
     """HEIC/HEIF 转 JPEG (Pillow + pillow-heif). 成功返回新路径, 失败返回 None."""
@@ -477,10 +442,8 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
             return None, "HEIC 转 JPEG 失败 (服务器缺 Pillow/pillow-heif), 先在手机相册里把这张照片导出成 JPEG 再传。"
         path = new_path
         ext = ".jpg"
-    elif ext == ".mp4":
-        # 手机直出的 MP4 的 moov 在文件尾, 浏览器要下完大半个文件才能开播;
-        # MOV 转出来的已经带 faststart, 这里只处理直接传的 MP4
-        ensure_faststart(path)
+    # MP4 按分片上传第一版 (v1.14) 原样保存, 不重混、不转码, 上传什么样存什么样.
+    # 需要 faststart 加速时, 管理员自己跑 fv 菜单 3 手动处理已有视频.
     vid = uuid.uuid4().hex[:12]
     fname = vid + ext
     final = os.path.join(VIDEOS_DIR, fname)
@@ -1963,7 +1926,7 @@ def upload():
         vis_html = f'<fieldset><legend>谁能看</legend><p class="muted small">勾了谁，就只有被勾的人能看；都不勾 = 谁都看不见（只有管理员能看）。</p><p><button type="button" class="btn small ghost" onclick="this.closest(\'fieldset\').querySelectorAll(\'input[name=vis]\').forEach(c=>c.checked=true)">全选</button></p>{_boxes}</fieldset>'
     else:
         vis_html = '<fieldset><legend>谁能看</legend><p class="muted small">还没加成员，现在传的视频只有管理员能看。先去成员管理加人，加好人再回来勾选谁能看。</p><p><a class="btn small ghost" href="/admin/members">去成员管理加人 →</a></p></fieldset>'
-    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 自动做 faststart（在线播秒开）；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
+    body = f"""<a class="back" href="/">← 回首页</a><div class="card narrow"><h1>上传视频</h1><p class="muted">手机拍的 MP4 / MOV 直接传，MOV 自动转成 MP4；MP4 原样保存；HEIC 照片自动转成 JPEG。大文件分片传，传完家里人就能看。</p>
     {'<p class="err">' + msg + '</p>' if msg else ''}
     <form method="post" enctype="multipart/form-data" id="upform"><label>视频文件（可一次选多个，批量传）<input type="file" name="video" id="upfile" accept="video/*,image/heic,image/heif" multiple required></label>
     <label>标题（只传一个文件时用，不填就用文件名；传多个时每个文件都用自己的文件名）<input name="title" id="uptitle" placeholder="比如：2026 春节家庭聚会"></label>
@@ -1983,6 +1946,7 @@ def upload():
         var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
             bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
         btn.disabled = true; prog.style.display = 'block';
+        // 上传时屏幕常亮: 息屏会挂起页面脚本, 分片链就断了; 传完/失败自动放开
         var wakeLock = null;
         function keepAwake(){{
           try{{
@@ -2002,6 +1966,7 @@ def upload():
         document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ vis.push(c.value); }});
         var titleOne = document.getElementById('uptitle').value;
         var done = 0, failed = 0, firstUrl = null;
+        // 单个文件分片上传 (按分片上传第一版 v1.14: 5MB 一片, 一片接一片顺序传, 传完拼起来)
         function uploadOne(file, idx, totalFiles){{
           var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
           var total = Math.max(1, Math.ceil(file.size / CHUNK));
@@ -2061,11 +2026,12 @@ def upload():
     </script>"""
     return page("上传视频", body)
 
-# ---- 一次性上传: 临时目录 data/tmp/<uid>/ 只在本次上传时存在, 传完 (成功或失败) 就删掉 ----
+# ---- 分片上传 (按第一版 v1.14 重写): 一片 5MB, 顺序传, 拼完原样保存 ----
+# 临时目录 data/tmp/<uid>/ 只在本次上传时存在, 传完 (成功或失败) 就删掉.
+# MP4 不重混、不转码; MOV/HEIC 的转换在 process_upload_file 里.
 @app.route("/upload/chunk", methods=["POST"])
 @admin_required
 def upload_chunk():
-    # 分片上传: 一片 5MB, 存到 data/tmp/<uid>/<idx>.part, 拼完再处理
     uid = (request.form.get("uid") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-_]{0,63}", uid):
         return jsonify({"ok": False, "error": "bad uid"}), 400
@@ -2135,6 +2101,7 @@ def upload_complete():
     if err:
         return jsonify({"ok": False, "error": err}), 400
     return jsonify({"ok": True, "url": f"{secret_prefix()}/play/{vid2}"})
+
 
 @app.route("/admin")
 @admin_required
