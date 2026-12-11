@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.32 - 自拍视频家庭分享
+视频分享 v1.34 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.32"
+    return "v1.34"
 
 VERSION = _app_version()
 PORT = 8090
@@ -164,6 +164,13 @@ def load_watchlog():
     return {}
 
 def save_watchlog(w):
+    # 防呆: 正在存的是空字典、但磁盘上已有非空日志时, 不覆盖 (防止一次读坏就把整本日志清空).
+    # 应用里从来没有“清空日志”的操作, 日志只增不减; 真要清空只能走卸载时删 data/.
+    try:
+        if not w and os.path.exists(WATCHLOG_JSON) and os.path.getsize(WATCHLOG_JSON) > 2:
+            return
+    except Exception:
+        pass
     tmp = WATCHLOG_JSON + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(w, f, ensure_ascii=False, indent=2)
@@ -229,6 +236,48 @@ def newest_first(vs):
     # 按上传时间倒序 (最新在前); 同一分钟内按原来顺序的后者 (后传的) 在前.
     # created 是 "YYYY-MM-DD HH:MM" 字符串, 字典序就是时间序.
     return [v for _, v in sorted(enumerate(vs), key=lambda p: (p[1].get("created", ""), p[0]), reverse=True)]
+
+# 连续播放 (v1.34): 上下集检测与排序.
+# 集数标记只认这几种, 避免把“中国”“上下”“下午”这种普通词误认成集数:
+# （上）/（中）/（下）全角括号, (上)/(中)/(下）半角括号, 上集/中集/下集,
+# 以及前面有空格/横线/下划线/括号、后面就是结尾的单独上/中/下 (如“视频 上”).
+_PART_RE = re.compile(r'[（(]\s*([上中下])\s*[)）]|([上中下])集|(?:^|[\s\-_（(])([上中下])\s*$')
+_PART_RANK = {"上": 0, "中": 1, "下": 2}
+def _part_rank(title):
+    m = _PART_RE.search(title or "")
+    if not m:
+        return None
+    ch = next((g for g in m.groups() if g), None)
+    return _PART_RANK.get(ch)
+def _base_title(title):
+    # 去掉集数标记, 得到同一视频的“底名”, 用来把上下集归成一组.
+    t = _PART_RE.sub("", title or "")
+    t = re.sub(r'[（(]\s*[)）]', "", t)
+    return t.strip()
+def _order_playlist(videos, sel_order=None):
+    """连续播放排序, 返回排好序的视频列表.
+    videos: 已按可见性过滤的视频 (只要视频, 不要照片).
+    sel_order: {vid: 勾选序号} (手动选片时传, 先勾的序号小); 不传则组间按最新在前.
+    规则 (用户确认): 先按底名把上下集归成一组; 组和组之间按勾选顺序 (没传 sel_order 就按最新在前);
+    组内按上->中->下 (勾选顺序在组里不算数); 没上下集标记的视频自己一组.
+    """
+    from collections import OrderedDict
+    groups = OrderedDict()
+    for v in videos:
+        groups.setdefault(_base_title(v.get("title", "")), []).append(v)
+    def group_key(item):
+        _, vs = item
+        if sel_order is not None:
+            return min(sel_order.get(v["id"], 1 << 30) for v in vs)
+        return max(v.get("created", "") for v in vs)
+    ordered = sorted(groups.items(), key=group_key, reverse=(sel_order is None))
+    out = []
+    for _, vs in ordered:
+        def rank(v):
+            r = _part_rank(v.get("title", ""))
+            return -1 if r is None else r
+        out.extend(sorted(vs, key=rank))
+    return out
 
 def fmt_size(n):
     n = int(n)
@@ -768,6 +817,61 @@ sw.addEventListener('click', function(){
 refresh();
 })();</script>"""
 
+# 连续播放 (v1.34): 首页选片模式 + 按标签/全部播. 底部选片栏 + 脚本, 只在首页用.
+PLAYLIST_HTML = """<div class="pickbar" id="pickBar" style="display:none"><span id="pickCount">已选 0 个</span><button class="btn" id="pickPlayBtn">▶ 播选中的 0 个</button><button class="btn ghost" id="pickCancelBtn">取消</button></div>
+<script>(function(){
+  // 连续播放: 按标签播 / 播全部 / 选片播. 选中的顺序就是勾选顺序 (数组顺序), 发给服务器排上下集.
+  var parts = window.location.pathname.split('/').filter(Boolean);
+  var prefix = parts.length ? '/' + parts[0] : '';
+  function startPlaylist(body){
+    fetch(prefix + '/api/playlist/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body), credentials:'same-origin'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        if(d.ok && d.first){ window.location.href = prefix + '/play/' + d.first + '?pl=1'; }
+        else { alert((d && d.msg) || '没有能播的视频。'); }
+      }).catch(function(){ alert('连续播放没启动，刷新页面再试一次。'); });
+  }
+  document.querySelectorAll('[data-play-tag]').forEach(function(b){
+    b.addEventListener('click', function(e){ e.preventDefault(); startPlaylist({mode:'tag', tag: b.dataset.playTag}); });
+  });
+  var playAll = document.getElementById('playAllBtn');
+  if(playAll) playAll.addEventListener('click', function(e){ e.preventDefault(); startPlaylist({mode:'all'}); });
+  var pickBtn = document.getElementById('pickBtn');
+  var pickBar = document.getElementById('pickBar');
+  var pickCount = document.getElementById('pickCount');
+  var pickPlay = document.getElementById('pickPlayBtn');
+  var pickCancel = document.getElementById('pickCancelBtn');
+  var selected = [];
+  if(!pickBtn) return;
+  function refreshBar(){
+    pickCount.textContent = '已选 ' + selected.length + ' 个';
+    pickPlay.textContent = '▶ 播选中的 ' + selected.length + ' 个';
+    pickBar.style.display = selected.length ? 'flex' : 'none';
+  }
+  function setPicking(on){
+    document.body.classList.toggle('picking', on);
+    pickBtn.textContent = on ? '完成' : '选片';
+    if(!on){ selected = []; document.querySelectorAll('.vcard.sel,.scard.sel').forEach(function(c){ c.classList.remove('sel'); }); pickBar.style.display = 'none'; }
+  }
+  pickBtn.addEventListener('click', function(){ setPicking(!document.body.classList.contains('picking')); });
+  document.querySelectorAll('.vcard,.scard').forEach(function(card){
+    card.addEventListener('click', function(e){
+      if(!document.body.classList.contains('picking')) return;
+      e.preventDefault();
+      var vid = card.dataset.vid;
+      var i = selected.indexOf(vid);
+      if(i >= 0){ selected.splice(i, 1); card.classList.remove('sel'); }
+      else { selected.push(vid); card.classList.add('sel'); }
+      refreshBar();
+    });
+  });
+  pickPlay.addEventListener('click', function(){
+    if(!selected.length) return;
+    startPlaylist({mode:'sel', vids: selected.slice()});
+  });
+  pickCancel.addEventListener('click', function(){ setPicking(false); });
+})();</script>"""
+
 def page(title, body, **kw):
     cfg = load_config()
     return render_template_string(BASE_HTML, title=title, site_name=cfg.get("site_name", "视频分享"), version=VERSION,
@@ -1018,6 +1122,40 @@ def api_watch():
     return jsonify({"ok": True})
 
 # ---------- home / play ----------
+# 连续播放 (v1.34): 开始/退出. 播放列表存在 session 里 (视频 id 的有序列表 + 显示名),
+# 播放页带 ?pl=1 进来时按它算“下一个”和“第 N / M 个”.
+@app.route("/api/playlist/start", methods=["POST"])
+@login_required
+def api_playlist_start():
+    d = request.get_json(silent=True) or {}
+    mode = (d.get("mode") or "").strip()
+    all_videos = [v for v in load_videos() if can_view(v) and v.get("kind") != "photo"]
+    if mode == "tag":
+        tag = (d.get("tag") or "").strip()
+        vs = [v for v in all_videos if v.get("tag", GENERAL_TAG) == tag]
+        ordered = _order_playlist(newest_first(vs))
+        label = tag
+    elif mode == "sel":
+        ids = [x for x in (d.get("vids") or []) if isinstance(x, str)]
+        sel_order = {vid: i for i, vid in enumerate(ids)}
+        by_id = {v["id"]: v for v in all_videos}
+        vs = [by_id[i] for i in ids if i in by_id]
+        ordered = _order_playlist(vs, sel_order=sel_order)
+        label = "已选"
+    else:
+        ordered = _order_playlist(newest_first(all_videos))
+        label = "全部"
+    if not ordered:
+        return jsonify({"ok": False, "msg": "没有能播的视频。"}), 400
+    session["cont_play"] = {"vids": [v["id"] for v in ordered], "label": label}
+    return jsonify({"ok": True, "first": ordered[0]["id"], "total": len(ordered)})
+
+@app.route("/api/playlist/clear", methods=["POST"])
+@login_required
+def api_playlist_clear():
+    session.pop("cont_play", None)
+    return jsonify({"ok": True})
+
 @app.route("/")
 @login_required
 def home():
@@ -1033,11 +1171,11 @@ def home():
     _push_card = PUSH_CARD_HTML.replace("__PREFIX__", secret_prefix()) if role() == "member" else ""
     def grid_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
-        return f"""<a class="vcard" href="/play/{v['id']}"><img src="{thumb}" alt="">
+        return f"""<a class="vcard" href="/play/{v['id']}" data-vid="{v['id']}"><span class="pickbox"></span><img src="{thumb}" alt="">
         <div class="vinfo"><b>{v['title']}</b>{ex_badge(v)}<span>{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</span></div></a>"""
     def row_card(v):
         thumb = f"/thumb/{v['id']}" if v.get("thumb") else "/static/icon-192.png"
-        return f"""<a class="scard" href="/play/{v['id']}"><img src="{thumb}" alt="">
+        return f"""<a class="scard" href="/play/{v['id']}" data-vid="{v['id']}"><span class="pickbox"></span><img src="{thumb}" alt="">
         <b>{v['title']}</b>{ex_badge(v)}<span>{dur_label(v)} · {fmt_size(v.get('size',0))}</span></a>"""
     if q or tag:
         # 搜索或点进某个分类: 网格列表
@@ -1060,7 +1198,7 @@ def home():
     # 两个以上标签有视频时: 恢复按标签分段, 每段只露两个视频、其余放"更多".
     if len(order) <= 1:
         cards = "".join(grid_card(v) for v in videos)
-        body = _push_card + search + f"""<div class="grid">{cards}</div>"""
+        body = _push_card + search + f"""<div class="toolbar"><button class="btn small" id="playAllBtn">▶ 连续播放</button><button class="btn small ghost" id="pickBtn">选片</button></div><div class="grid">{cards}</div>""" + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
         return page("首页", body)
     secs = ""
     for c in order:
@@ -1068,8 +1206,9 @@ def home():
         if not vs:
             continue
         row = "".join(row_card(v) for v in vs)
-        secs += f"""<div class="sec"><div class="sec-h"><h2>{c}</h2><a href="/?tag={c}">更多 ›</a></div><div class="srow">{row}</div></div>"""
-    body = _push_card + search + secs
+        c_esc = c.replace('"', '&quot;')
+        secs += f"""<div class="sec"><div class="sec-h"><h2>{c}</h2><span><button class="btn small" data-play-tag="{c_esc}">▶ 连续播放</button> <a href="/?tag={c}">更多 ›</a></span></div><div class="srow">{row}</div></div>"""
+    body = _push_card + search + f"""<div class="toolbar"><button class="btn small ghost" id="pickBtn">选片</button></div>""" + secs + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
     return page("首页", body)
 
 @app.route("/thumb/<vid>")
@@ -1329,6 +1468,7 @@ PLAYER_JS = """
         sub = document.getElementById('tsheetSub'), picker = document.getElementById('tpicker'),
         stopRow = document.getElementById('tStop');
     var LS_KEY = 'fv_sleep_timer_min';
+    var LS_END = 'fv_sleep_timer_end';
     var DEFAULT_MIN = 30;
     var endTime = 0, curMin = 0, checkId = null;
     function lastMin(){
@@ -1336,6 +1476,7 @@ PLAYER_JS = """
       return DEFAULT_MIN;
     }
     function saveMin(n){ try { localStorage.setItem(LS_KEY, String(n)); } catch(e){} }
+    function saveEnd(t){ try { if(t) localStorage.setItem(LS_END, String(t)); else localStorage.removeItem(LS_END); } catch(e){} }
     function fmt(s){ s = Math.max(0, Math.floor(s)); var m = Math.floor(s/60), x = s%60; return String(m).padStart(2,'0') + ':' + String(x).padStart(2,'0'); }
     function showLeft(){
       if(!endTime) return;
@@ -1356,6 +1497,7 @@ PLAYER_JS = """
     function startTimer(min){
       curMin = min; saveMin(min);
       endTime = Date.now() + min * 60000;
+      saveEnd(endTime);
       setSwitch(true);
       showLeft();
       if(checkId) clearInterval(checkId);
@@ -1365,6 +1507,7 @@ PLAYER_JS = """
     function stopTimer(expired){
       if(checkId){ clearInterval(checkId); checkId = null; }
       endTime = 0; curMin = 0;
+      saveEnd(0);
       setSwitch(false);
       label.textContent = '⏱ 定时关闭';
       markSheet(null);
@@ -1473,6 +1616,22 @@ PLAYER_JS = """
     document.addEventListener('visibilitychange', function(){
       if(!document.hidden) checkTimer();
     });
+    // 跨页续跑 (连续播放跳到下一个是新页面): 进页面时把上次存的结束时间读回来接着倒计时;
+    // 已过期的就清掉, 不再恢复.
+    try {
+      var savedEnd = parseInt(localStorage.getItem(LS_END), 10);
+      if(savedEnd && savedEnd > Date.now()){
+        endTime = savedEnd;
+        curMin = Math.max(1, Math.round((savedEnd - Date.now()) / 60000));
+        setSwitch(true);
+        showLeft();
+        if(checkId) clearInterval(checkId);
+        checkId = setInterval(checkTimer, 1000);
+        markSheet(curMin);
+      } else if(savedEnd){
+        localStorage.removeItem(LS_END);
+      }
+    } catch(e){}
   })();
   // 观看日志: 成员看视频时, 每 10 秒往服务器报一次看到哪 + 这 10 秒实际播了多久;
   // 暂停、播完、切后台、关页面时再补报一次. 只记成员, 管理员不记 (服务器那边也拦一道).
@@ -1507,6 +1666,73 @@ PLAYER_JS = """
     window.addEventListener('pagehide', function(){ send(); });
     setInterval(function(){ if(!v.paused) send(); }, 10000);
   })();
+  // 连续播放 (v1.34): 播完自动跳下一个. 开关默认开, 状态记在 localStorage;
+  // 下一个地址是播放页写在 #player 的 data-next 里 (服务器按播放列表算好);
+  // 没下一个 (最后一个) 就停住. “退出连续播放”清掉服务器的播放列表, 回到只播当前这一个.
+  (function(){
+    var ctl = document.getElementById('contCtl');
+    if(!ctl) return;
+    var sw = document.getElementById('contSwitch'), knob = document.getElementById('contKnob'),
+        exit = document.getElementById('exitCont');
+    var nextUrl = (p.dataset && p.dataset.next) || '';
+    var KEY = 'fv_cont_play';
+    var on = true;
+    try { on = localStorage.getItem(KEY) !== '0'; } catch(e){}
+    function setSwitch(v){
+      on = v;
+      sw.classList.toggle('on', !!v);
+      knob.style.left = v ? '22px' : '2px';
+      try { localStorage.setItem(KEY, v ? '1' : '0'); } catch(e){}
+    }
+    function goNext(){
+      if(!on || !nextUrl) return;
+      window.location.href = nextUrl;
+    }
+    v.addEventListener('ended', goNext);
+    // 开关: 点按切换; 拖动圆钮滑到哪边算哪边 (和定时开关同一套, iOS Safari 不用 preventDefault)
+    var dragging = false, startX = 0, startLeft = 2, moved = 0, lastPointerEnd = 0;
+    function px(e){ return e.touches ? e.touches[0].clientX : e.clientX; }
+    sw.addEventListener('pointerdown', function(e){
+      dragging = true; moved = 0; startX = px(e);
+      startLeft = parseInt(knob.style.left || '2', 10);
+      knob.style.transition = 'none';
+      if(sw.setPointerCapture) sw.setPointerCapture(e.pointerId);
+    });
+    sw.addEventListener('pointermove', function(e){
+      if(!dragging) return;
+      var dx = px(e) - startX; moved = Math.max(moved, Math.abs(dx));
+      knob.style.left = Math.max(2, Math.min(22, startLeft + dx)) + 'px';
+    });
+    function endDrag(){
+      if(!dragging) return; dragging = false; knob.style.transition = 'left .18s';
+      lastPointerEnd = Date.now();
+      var cur = parseInt(knob.style.left || '2', 10);
+      if(moved < 5){ setSwitch(!on); }
+      else if(cur >= 12){ setSwitch(true); }
+      else { setSwitch(false); }
+    }
+    sw.addEventListener('pointerup', endDrag);
+    sw.addEventListener('pointercancel', function(){ dragging = false; knob.style.transition = 'left .18s'; knob.style.left = (on ? '22px' : '2px'); });
+    sw.addEventListener('click', function(){
+      if(Date.now() - lastPointerEnd < 500) return;
+      setSwitch(!on);
+    });
+    // 整个按钮点文字也切换 (开关本身除外, 免得重复)
+    ctl.addEventListener('click', function(e){
+      if(e.target.closest('#contSwitch')) return;
+      setSwitch(!on);
+    });
+    if(exit){
+      exit.addEventListener('click', function(e){
+        e.preventDefault();
+        var parts = window.location.pathname.split('/').filter(Boolean);
+        var prefix = parts.length ? '/' + parts[0] : '';
+        fetch(prefix + '/api/playlist/clear', {method:'POST', credentials:'same-origin'}).catch(function(){});
+        window.location.href = window.location.pathname.split('?')[0];
+      });
+    }
+    setSwitch(on);
+  })();
   syncPlay(); syncMute(); syncTime();
 })();
 </script>"""
@@ -1520,14 +1746,27 @@ def play(vid):
     if role() == "member":
         mark_seen(session.get("user", ""), vid)
     cfg = load_config()
+    # 连续播放 (v1.34): 带 ?pl=1 进来且 session 里有播放列表、当前视频在列表里, 才算在连续播放中
+    cont = None
+    if request.args.get("pl", "") == "1":
+        cp = session.get("cont_play") or {}
+        vids = cp.get("vids") or []
+        if vid in vids:
+            idx = vids.index(vid)
+            nxt = vids[idx + 1] if idx + 1 < len(vids) else None
+            cont = {"label": cp.get("label", ""), "idx": idx, "total": len(vids),
+                    "next": (secret_prefix() + f"/play/{nxt}?pl=1") if nxt else None}
     dl = f'<a class="btn" href="/download/{vid}">保存到本地</a>' if cfg.get("allow_download") else '<span class="muted">下载已关闭</span>'
     if v.get("kind") == "photo":
         _media = f'<img src="/stream/{vid}" style="width:100%;border-radius:12px" alt="{v["title"]}">'
         timer_ctl = ""
         timer_sheet = ""
+        cont_ctl = ""
+        cont_bar = ""
+        cont_next_btn = ""
     else:
         # 自定义播放器: 静音左上, 全屏右上 (和原来系统播放器对换); 全屏强制横屏
-        _media = f'''<div class="player" id="player"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
+        _media = f'''<div class="player" id="player" data-next="{(cont or {}).get("next") or ""}"><video id="pv" playsinline preload="metadata" poster="/thumb/{vid}" src="/stream/{vid}"></video>
         <button class="pbtn mute" id="btnMute" aria-label="静音"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="#fff" stroke="none"></polygon><path d="M15.5 8.5a5 5 0 0 1 0 7"></path><path d="M18.5 5.5a9 9 0 0 1 0 13"></path></svg></button>
         <button class="pbtn fs" id="btnFs" aria-label="全屏">⤢</button>
         <div class="pcenter" id="pcenter"><button id="btnBack" aria-label="后退10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 1-7 4.6" stroke-linecap="round"/><path d="M4.5 3.5v5h5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button><button class="pplay" id="btnPlay" aria-label="播放"><svg viewBox="0 0 24 24" width="30" height="30" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></button><button id="btnFwd" aria-label="前进10秒"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#fff" stroke-width="1.8"><path d="M12 4.5a7.5 7.5 0 1 0 7 4.6" stroke-linecap="round"/><path d="M19.5 3.5v5h-5" stroke-linecap="round" stroke-linejoin="round"/><text x="12" y="15.5" text-anchor="middle" font-size="7.5" fill="#fff" stroke="none">10</text></svg></button></div>
@@ -1555,11 +1794,23 @@ def play(vid):
   <div class="tstop" id="tStop" style="display:none">取消定时</div>
   <button class="tbtn-cancel" id="tsheetCancel">取消</button>
 </div>'''
+        # 连续播放开关 + 状态条 (只在连续播放中出现): 开关复用定时那个苹果开关样式
+        cont_ctl = ""
+        cont_bar = ""
+        cont_next_btn = ""
+        if cont:
+            cont_ctl = '''<div class="timer-btn" id="contCtl"><span>▶ 连续播放</span><div class="tswitch" id="contSwitch"><div class="tknob" id="contKnob"></div></div></div>'''
+            if cont["next"]:
+                cont_next_btn = f'<a class="btn ghost" id="nextBtn" href="{cont["next"]}">下一个 ›</a>'
+            cont_bar = f'''<p class="cont-bar">正在连续播放：{cont["label"]}（第 {cont["idx"] + 1} / {cont["total"]} 个） <a href="#" id="exitCont">退出连续播放</a></p>'''
     body = f"""<a class="back" href="/">← 回列表</a>
     <div class="card"><span class="tag">{v.get('tag', GENERAL_TAG)}</span> {f'<span class="tag">{vis_label(v)}</span>' if role()=='admin' else ''}{ex_badge(v)}<h1>{v['title']}</h1><p class="muted">{dur_label(v)} · {fmt_size(v.get('size',0))} · {v.get('created','')[:10]}</p>
+    {cont_bar}
     {_media}
     <div class="row">{dl}
     {timer_ctl}
+    {cont_ctl}
+    {cont_next_btn}
     {'<a class="btn ghost" href="/admin/videos">管理这个视频</a>' if role()=='admin' else ''}</div>
     <p class="muted small">在线播是边下边播，拖进度条不用等下完；保存到本地后，没网也能看。</p></div>
     {timer_sheet}""" + PLAYER_JS

@@ -47,8 +47,21 @@ html[data-theme="light"] .tag.ex{background:#fee2e2;color:#b91c1c}
 .scard b{display:block;font-size:14px;margin-top:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .scard span{font-size:12px;color:var(--muted)}
 .search{display:flex;gap:8px;margin-bottom:12px}.search input{flex:1;margin:0}.search button{white-space:nowrap}
+.toolbar{display:flex;gap:8px;margin-bottom:12px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:14px}
-.vcard{background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;color:var(--text)}
+.vcard{position:relative;background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;color:var(--text)}
+.vcard.sel{outline:2px solid #2563eb}
+.scard{position:relative}
+.scard.sel img{outline:2px solid #2563eb}
+/* 连续播放 (v1.34): 选片勾选框 (平时隐藏, 选片模式才显示) + 底部选片栏 + 状态条 */
+.pickbox{display:none;position:absolute;top:8px;left:8px;width:24px;height:24px;border-radius:50%;border:2px solid #fff;background:rgba(0,0,0,.55);color:#fff;font-size:14px;line-height:21px;text-align:center;z-index:2}
+.picking .pickbox{display:block}
+.vcard.sel .pickbox,.scard.sel .pickbox{background:#2563eb;border-color:#2563eb}
+.vcard.sel .pickbox::after,.scard.sel .pickbox::after{content:'✓'}
+.pickbar{position:fixed;left:0;right:0;bottom:0;z-index:50;background:var(--surface2);border-top:1px solid var(--border);padding:10px 12px calc(10px + env(safe-area-inset-bottom));display:flex;gap:10px;align-items:center;justify-content:space-between;box-shadow:0 -8px 30px rgba(0,0,0,.4)}
+.pickbar span{font-size:14px;color:var(--text)}
+.cont-bar{font-size:14px;color:var(--muted);margin:0 0 10px}
+.cont-bar a{color:var(--link)}
 .vcard img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block;background:#000}
 .vinfo{padding:10px}.vinfo b{display:block;font-size:14px;margin-bottom:4px}.vinfo span{font-size:12px;color:var(--muted)}
 video{width:100%;border-radius:10px;background:#000;max-height:60vh}
@@ -108,6 +121,8 @@ code{background:var(--surface2);padding:2px 6px;border-radius:6px}
 .tswitch.on{background:#30d158}
 .tknob{position:absolute;top:2px;left:2px;width:27px;height:27px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35);transition:left .18s}
 .tsheet{position:fixed;left:0;right:0;bottom:0;z-index:60;background:var(--surface2);border-radius:22px 22px 0 0;padding:6px 0 calc(12px + env(safe-area-inset-bottom));box-shadow:0 -8px 30px rgba(0,0,0,.5)}
+/* 网页版（桌面，>=1024px）：卡片改成播放器三分之二宽，居中放播放器正下方；手机（<1024px）保持满宽不变 */
+@media (min-width:1024px){.tsheet{left:50%;right:auto;transform:translateX(-50%);width:66.666%}}
 .tsheet-mask{position:fixed;inset:0;z-index:55;background:rgba(0,0,0,.4)}
 .tsheet-handle{width:36px;height:5px;border-radius:3px;background:#48484a;margin:6px auto 8px}
 .tsheet-title{text-align:center;font-size:16px;font-weight:600;color:var(--text);padding:2px 0 4px}

@@ -157,6 +157,10 @@ do_upgrade() {
     local src
     src=$(find "$tmp/new" -maxdepth 2 -name app.py -print -quit | xargs dirname)
     [ -z "$src" ] && { say "包里没找到 app.py"; rm -rf "$tmp"; return; }
+    # 升级前先把整个 data/ 备份 (配置、视频清单、观看日志、视频文件、缩略图、隧道 Token):
+    # 升级绝不动 data/, 万一哪一步出问题还能原样恢复, 观看日志前后不断档.
+    local data_bak="$tmp/data-backup.tar.gz"
+    tar czf "$data_bak" -C "$APP_DIR" data 2>/dev/null || { say "注意：升级前备份 data/ 失败, 先停在这里, 没动旧版"; rm -rf "$tmp"; return; }
     mkdir -p "$tmp/backup"
     for f in app.py requirements.txt menu.sh uninstall.sh README.md VERSION; do [ -e "$APP_DIR/$f" ] && cp -r "$APP_DIR/$f" "$tmp/backup/"; done
     [ -d "$APP_DIR/static" ] && cp -r "$APP_DIR/static" "$tmp/backup/"
@@ -170,12 +174,27 @@ do_upgrade() {
     sleep 2
     local ok=0
     for i in 1 2 3; do health_ok && { ok=1; break; }; sleep 2; done
+    # 升级后验 data/ 完整性: 配置、视频清单、观看日志都在且是合法 JSON, 否则从升级前备份原样恢复.
+    # 这样升级永远不丢数据, 观看日志升级前后不断档.
+    local data_ok=1
+    for f in config.json videos.json watchlog.json; do
+        if [ ! -f "$APP_DIR/data/$f" ]; then data_ok=0; say "注意：升级后 data/$f 不见了, 从备份恢复..."; fi
+    done
+    if [ "$data_ok" = "1" ]; then
+        for f in config.json videos.json watchlog.json; do
+            python3 -c "import json;json.load(open('$APP_DIR/data/$f'))" 2>/dev/null || { data_ok=0; say "注意：升级后 data/$f 损坏了, 从备份恢复..."; }
+        done
+    fi
+    if [ "$data_ok" = "0" ]; then
+        tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "数据已从升级前备份恢复 (配置、视频清单、观看日志都在)" || say "注意：数据恢复失败, 备份在 $data_bak, 手动解开恢复"
+    fi
     if [ "$ok" = "1" ]; then
-        say "升级完成: $cur -> $ver, 网页正常"
+        say "升级完成: $cur -> $ver, 网页正常, 数据已保留 (配置、视频清单、观看日志都在)"
     else
         say "升级后网页没响应, 回滚到旧版..."
         for f in app.py requirements.txt menu.sh uninstall.sh README.md VERSION; do [ -e "$tmp/backup/$f" ] && cp -r "$tmp/backup/$f" "$APP_DIR/"; done
         [ -d "$tmp/backup/static" ] && { rm -rf "$APP_DIR/static"; cp -r "$tmp/backup/static" "$APP_DIR/"; }
+        tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "回滚时数据也已恢复 (配置、视频清单、观看日志都在)"
         cp "$APP_DIR/menu.sh" "$BINDIR/fv" 2>/dev/null
         systemctl restart "$SERVICE"
         say "已回滚到 $cur, 看日志: journalctl -u $SERVICE -f"
