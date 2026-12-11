@@ -135,6 +135,49 @@ do_backup() {
     tar czf "$f" -C "$APP_DIR" data && say "备份好了: $f" && ls -lh "$f"
 }
 
+# 日志备份 (v1.40): 只备小文件 (配置、视频清单、观看日志、隧道 Token), 不备视频/缩略图/临时上传片.
+# 备到 data/log-backups/, 文件名带北京时间. 定时备 (sched-) 留最近 2 个, 升级前备 (upgrade-) 留最近 1 个, 总共不超过 3 个, 旧的自动删.
+LOG_BACKUP_DIR="$APP_DIR/data/log-backups"
+LAST_LOG_BACKUP=""
+backup_logs() {
+    local tag="$1"   # sched (定时) 或 upgrade (升级前)
+    local dir="$LOG_BACKUP_DIR"
+    mkdir -p "$dir" || return 1
+    local ts out files f n base
+    ts=$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)
+    out="$dir/$tag-$ts.tar.gz"
+    # 同一秒备两次会同名: 已存在就加 -1 / -2, 不互相覆盖
+    n=0; base="$out"
+    while [ -e "$out" ]; do n=$((n+1)); out="${base%.tar.gz}-$n.tar.gz"; done
+    files=""
+    for f in config.json videos.json watchlog.json tunnel.env; do
+        [ -f "$APP_DIR/data/$f" ] && files="$files data/$f"
+    done
+    if [ -z "$files" ]; then say "日志备份: 没有可备的小文件"; return 1; fi
+    # shellcheck disable=SC2086
+    tar czf "$out" -C "$APP_DIR" $files 2>/dev/null || { say "日志备份失败"; return 1; }
+    LAST_LOG_BACKUP="$out"
+    say "日志备份好了: $out ($(du -h "$out" | cut -f1))"
+    prune_log_backups
+    return 0
+}
+prune_log_backups() {
+    local dir="$LOG_BACKUP_DIR"
+    [ -d "$dir" ] || return 0
+    local f
+    # 定时备份留最近 2 个, 升级前备份留最近 1 个, 总共不超过 3 个
+    ls -t "$dir"/sched-*.tar.gz 2>/dev/null | tail -n +3 | while read -r f; do rm -f "$f"; done
+    ls -t "$dir"/upgrade-*.tar.gz 2>/dev/null | tail -n +2 | while read -r f; do rm -f "$f"; done
+}
+# 定时日志备份的 cron (v1.40): 每天北京时间 02:00 / 10:00 / 17:00 / 22:00, 对应 UTC 18:00 / 02:00 / 09:00 / 14:00 (服务器是 UTC).
+install_log_backup_cron() {
+    need_root || return 1
+    local line="0 2,9,14,18 * * * $BINDIR/fv backup-logs >/dev/null 2>&1"
+    (crontab -l 2>/dev/null | grep -v 'fv backup-logs'; echo "$line") | crontab - 2>/dev/null \
+        && say "定时日志备份已设好: 每天北京时间 02:00 / 10:00 / 17:00 / 22:00" \
+        || say "注意: 定时日志备份的 cron 没装上, 手动装: crontab -e, 加一行: $line"
+}
+
 do_upgrade() {
     need_root || return
     local tmp ver zip sha cur
@@ -157,10 +200,22 @@ do_upgrade() {
     local src
     src=$(find "$tmp/new" -maxdepth 2 -name app.py -print -quit | xargs dirname)
     [ -z "$src" ] && { say "包里没找到 app.py"; rm -rf "$tmp"; return; }
-    # 升级前先把整个 data/ 备份 (配置、视频清单、观看日志、视频文件、缩略图、隧道 Token):
-    # 升级绝不动 data/, 万一哪一步出问题还能原样恢复, 观看日志前后不断档.
-    local data_bak="$tmp/data-backup.tar.gz"
-    tar czf "$data_bak" -C "$APP_DIR" data 2>/dev/null || { say "注意：升级前备份 data/ 失败, 先停在这里, 没动旧版"; rm -rf "$tmp"; return; }
+    # 升级前备一次日志 (v1.40): 只备小文件 (配置、视频清单、观看日志、隧道 Token), 不备视频 (视频 2.1G, 升级不动它, 备它又大又慢).
+    # 四个小文件加起来 < 10MB 才备; 太大就不备, 改用最近一次定时备份当恢复源.
+    local data_bak=""
+    local small_size
+    small_size=$(du -sb "$APP_DIR/data/config.json" "$APP_DIR/data/videos.json" "$APP_DIR/data/watchlog.json" "$APP_DIR/data/tunnel.env" 2>/dev/null | awk '{s+=$1} END {print s+0}')
+    if [ "$small_size" -lt 10485760 ]; then
+        LAST_LOG_BACKUP=""
+        backup_logs upgrade
+        data_bak="$LAST_LOG_BACKUP"
+    else
+        say "注意: 日志文件太大 (${small_size} 字节), 升级前不备份"
+    fi
+    if [ -z "$data_bak" ]; then
+        data_bak=$(ls -t "$LOG_BACKUP_DIR"/*.tar.gz 2>/dev/null | head -n 1)
+        [ -n "$data_bak" ] && say "用最近一次日志备份当恢复源: $data_bak" || say "注意: 没有可用的日志备份, 升级继续 (data/ 不会被动)"
+    fi
     mkdir -p "$tmp/backup"
     for f in app.py requirements.txt menu.sh uninstall.sh README.md VERSION; do [ -e "$APP_DIR/$f" ] && cp -r "$APP_DIR/$f" "$tmp/backup/"; done
     [ -d "$APP_DIR/static" ] && cp -r "$APP_DIR/static" "$tmp/backup/"
@@ -186,15 +241,20 @@ do_upgrade() {
         done
     fi
     if [ "$data_ok" = "0" ]; then
-        tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "数据已从升级前备份恢复 (配置、视频清单、观看日志都在)" || say "注意：数据恢复失败, 备份在 $data_bak, 手动解开恢复"
+        if [ -n "$data_bak" ] && [ -f "$data_bak" ]; then
+            tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "数据已从日志备份恢复 (配置、视频清单、观看日志都在)" || say "注意：数据恢复失败, 备份在 $data_bak, 手动解开恢复"
+        else
+            say "注意：升级后 data/ 有问题, 但没有可用的日志备份, 请手动检查"
+        fi
     fi
     if [ "$ok" = "1" ]; then
         say "升级完成: $cur -> $ver, 网页正常, 数据已保留 (配置、视频清单、观看日志都在)"
+        install_log_backup_cron
     else
         say "升级后网页没响应, 回滚到旧版..."
         for f in app.py requirements.txt menu.sh uninstall.sh README.md VERSION; do [ -e "$tmp/backup/$f" ] && cp -r "$tmp/backup/$f" "$APP_DIR/"; done
         [ -d "$tmp/backup/static" ] && { rm -rf "$APP_DIR/static"; cp -r "$tmp/backup/static" "$APP_DIR/"; }
-        tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "回滚时数据也已恢复 (配置、视频清单、观看日志都在)"
+        if [ -n "$data_bak" ] && [ -f "$data_bak" ]; then tar xzf "$data_bak" -C "$APP_DIR" 2>/dev/null && say "回滚时数据也已恢复 (配置、视频清单、观看日志都在)"; fi
         cp "$APP_DIR/menu.sh" "$BINDIR/fv" 2>/dev/null
         systemctl restart "$SERVICE"
         say "已回滚到 $cur, 看日志: journalctl -u $SERVICE -f"
@@ -447,6 +507,12 @@ tunnel_menu() {
         esac
     done
 }
+
+# 非交互命令 (供 cron / 脚本调用): fv backup-logs (定时备日志), fv install-log-backup-cron (装定时备份)
+case "$1" in
+    backup-logs) backup_logs sched; exit $? ;;
+    install-log-backup-cron) install_log_backup_cron; exit $? ;;
+esac
 
 while true; do
     echo ""
