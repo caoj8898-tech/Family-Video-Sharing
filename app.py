@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.35 - 自拍视频家庭分享
+视频分享 v1.36 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.35"
+    return "v1.36"
 
 VERSION = _app_version()
 PORT = 8090
@@ -1198,7 +1198,7 @@ def home():
     # 两个以上标签有视频时: 恢复按标签分段, 每段只露两个视频、其余放"更多".
     if len(order) <= 1:
         cards = "".join(grid_card(v) for v in videos)
-        body = _push_card + search + f"""<div class="toolbar"><button class="btn small" id="playAllBtn">▶ 连续播放</button><button class="btn small ghost" id="pickBtn">选片</button></div><div class="grid">{cards}</div>""" + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
+        body = _push_card + search + f"""<div class="toolbar"><button class="btn small" id="playAllBtn">▶ 连续播放</button><button class="btn small" id="pickBtn">选片</button></div><div class="grid">{cards}</div>""" + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
         return page("首页", body)
     secs = ""
     for c in order:
@@ -1208,7 +1208,7 @@ def home():
         row = "".join(row_card(v) for v in vs)
         c_esc = c.replace('"', '&quot;')
         secs += f"""<div class="sec"><div class="sec-h"><h2>{c}</h2><span><button class="btn small" data-play-tag="{c_esc}">▶ 连续播放</button> <a href="/?tag={c}">更多 ›</a></span></div><div class="srow">{row}</div></div>"""
-    body = _push_card + search + f"""<div class="toolbar"><button class="btn small ghost" id="pickBtn">选片</button></div>""" + secs + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
+    body = _push_card + search + f"""<div class="toolbar"><button class="btn small" id="pickBtn">选片</button></div>""" + secs + PLAYLIST_HTML.replace("__PREFIX__", secret_prefix())
     return page("首页", body)
 
 @app.route("/thumb/<vid>")
