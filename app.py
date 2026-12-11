@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.34 - 自拍视频家庭分享
+视频分享 v1.35 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.34"
+    return "v1.35"
 
 VERSION = _app_version()
 PORT = 8090
@@ -668,7 +668,7 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>{{ title }} - {{ site_name }}</title>
-<script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=6&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
+<script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=7&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
 <link rel="stylesheet" href="/static/style.css?v={{ version }}"></head>
 <body><header class="top"><button class="menu-btn" id="menuBtn" type="button" onclick="toggleMenu(event)" aria-label="菜单">☰</button><a class="brand" href="/">▶ {{ site_name }}</a><button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button>
 <nav class="navmenu" id="navMenu" style="display:none">{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}{% if is_login %}<a href="/logout">退出</a>{% endif %}</nav></header>
@@ -679,7 +679,7 @@ function applyThemeLabel(){var b=document.getElementById('themeBtn');if(!b)retur
 function toggleMenu(e){if(e)e.stopPropagation();var m=document.getElementById('navMenu');if(!m)return;m.style.display=(m.style.display==='block')?'none':'block';}
 document.addEventListener('click',function(e){var m=document.getElementById('navMenu');var b=document.getElementById('menuBtn');if(m&&m.style.display==='block'&&e.target!==m&&!m.contains(e.target)&&e.target!==b&&!(b&&b.contains(e.target))){m.style.display='none';}});
 function toggleTheme(){var t=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',t);try{localStorage.setItem('fv-theme',t);}catch(e){}applyThemeLabel();}
-function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Date().getHours();document.documentElement.setAttribute('data-theme',(h>=6&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
+function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Date().getHours();document.documentElement.setAttribute('data-theme',(h>=7&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
 applyThemeLabel();setInterval(autoTheme,600000);
 if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(()=>{});}</script>
 {% if is_login %}<script>setInterval(function(){fetch("{{ prefix }}/api/me").then(function(r){if(r.status===401){location.reload();}}).catch(function(){});},10000);</script>{% endif %}
