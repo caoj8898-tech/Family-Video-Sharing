@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-视频分享 v1.36 - 自拍视频家庭分享
+视频分享 v1.37 - 自拍视频家庭分享
 DD 部署, 端口 8090, PWA, 成员制, 迁移菜单
 只依赖 Flask, 无数据库, 视频+配置都在 data/ 目录里, 方便整包迁移.
 新视频提醒: Web Push + 角标, 要 HTTPS (Cloudflare Tunnel) 才能用.
@@ -31,7 +31,7 @@ def _app_version():
                 return v
     except Exception:
         pass
-    return "v1.36"
+    return "v1.37"
 
 VERSION = _app_version()
 PORT = 8090
@@ -237,29 +237,71 @@ def newest_first(vs):
     # created 是 "YYYY-MM-DD HH:MM" 字符串, 字典序就是时间序.
     return [v for _, v in sorted(enumerate(vs), key=lambda p: (p[1].get("created", ""), p[0]), reverse=True)]
 
-# 连续播放 (v1.34): 上下集检测与排序.
-# 集数标记只认这几种, 避免把“中国”“上下”“下午”这种普通词误认成集数:
-# （上）/（中）/（下）全角括号, (上)/(中)/(下）半角括号, 上集/中集/下集,
-# 以及前面有空格/横线/下划线/括号、后面就是结尾的单独上/中/下 (如“视频 上”).
-_PART_RE = re.compile(r'[（(]\s*([上中下])\s*[)）]|([上中下])集|(?:^|[\s\-_（(])([上中下])\s*$')
+# 连续播放 (v1.34): 上下集检测与排序. (v1.37: 再加字母 ABC / 数字 123 序号; 序号可出现在开头/中间/末尾)
+# 序号标记只认这几种, 避免把普通词误认成序号:
+# 上/中/下: （上）/（中）/（下）括号里 (任何位置), 上集/中集/下集 (任何位置),
+#   以及单独一个上/中/下, 前面是中文/空格/横线/下划线/括号/开头, 后面是中文/空格/横线/下划线/括号/结尾,
+#   但后面不能是常见词的续字 (上午/下午/上下/上面/下面/上海/中国/中间/中心/中文/中央/下载/下棋/下雨/上车/下车/上课/下课/上班/下班/上网/上学/上台),
+#   所以“上海”“中国”“上午”这种不算序号.
+# 字母 (不分大小写): （A）/(A) 括号里 (任何位置), 以及单独一个字母,
+#   前面是中文/空格/横线/下划线/括号/开头, 后面是中文/空格/横线/下划线/括号/结尾 (不是字母/数字),
+#   如开头“A旅游”、中间“旅游A北京”、末尾“旅游A”; “NBA”“ABC”这种字母连着字母的不算.
+# 数字: （1）/(1) 括号里 (任何位置), 第1集 (任何位置), 以及单独一个数字,
+#   前面是中文/空格/横线/下划线/括号/开头, 后面是中文/空格/横线/下划线/括号/结尾 (不是数字),
+#   如开头“1旅游”、中间“旅游1北京”、末尾“旅游1”; “12”认成一个数 12, 不是 1 和 2.
+# 常见词续字 (上/中/下后面跟这些字时, 是普通词不是序号)
+_COMMON_AFTER = "午下面海车课班网学台国间心文央载棋雨"
+_PART_RE = re.compile(
+    r'[（(]\s*([上中下])\s*[)）]|([上中下])集'
+    r'|(?<=[\u4e00-\u9fff\s\-_（(])(?<![上中下])([上中下])(?![午下面海车课班网学台国间心文央载棋雨])(?=[\u4e00-\u9fff\s\-_）)]|$)'
+    r'|^([上中下])(?![午下面海车课班网学台国间心文央载棋雨])(?=[\u4e00-\u9fff\s\-_（(])'
+)
 _PART_RANK = {"上": 0, "中": 1, "下": 2}
+_LETTER_RE = re.compile(
+    r'[（(]\s*([A-Za-z])\s*[)）]'
+    r'|(?<=[\u4e00-\u9fff\s\-_（(])([A-Za-z])(?=[\u4e00-\u9fff\s\-_）)]|$)'
+    r'|^([A-Za-z])(?=[\u4e00-\u9fff\s\-_（(])'
+)
+_NUM_RE = re.compile(
+    r'[（(]\s*(\d+)\s*[)）]|第(\d+)集'
+    r'|(?<=[\u4e00-\u9fff\s\-_（(])(\d+)(?=[\u4e00-\u9fff\s\-_）)]|$)'
+    r'|^(\d+)(?=[\u4e00-\u9fff\s\-_（(])'
+)
+def _seq_key(title):
+    """同一视频各集的排序键. 返回 (类型, 值), 类型越小越先; 没标记的排最前 (-1).
+    类型: 0=上/中/下, 1=字母 A-Z, 2=数字; 同组里一般只有一种标记, 混用时按这个顺序排."""
+    t = title or ""
+    m = _PART_RE.search(t)
+    if m:
+        ch = next((g for g in m.groups() if g), None)
+        return (0, _PART_RANK.get(ch, 0))
+    m = _LETTER_RE.search(t)
+    if m:
+        ch = next((g for g in m.groups() if g), None)
+        return (1, ord(ch.upper()) - ord("A"))
+    m = _NUM_RE.search(t)
+    if m:
+        num = next((g for g in m.groups() if g), None)
+        return (2, int(num))
+    return (-1, 0)
 def _part_rank(title):
-    m = _PART_RE.search(title or "")
-    if not m:
-        return None
-    ch = next((g for g in m.groups() if g), None)
-    return _PART_RANK.get(ch)
+    r = _seq_key(title)
+    return r[1] if r[0] == 0 else None
 def _base_title(title):
-    # 去掉集数标记, 得到同一视频的“底名”, 用来把上下集归成一组.
-    t = _PART_RE.sub("", title or "")
+    # 去掉序号标记 (上/中/下、字母、数字), 得到同一视频的“底名”, 用来把各集归成一组.
+    t = title or ""
+    t = _PART_RE.sub("", t)
+    t = _LETTER_RE.sub("", t)
+    t = _NUM_RE.sub("", t)
     t = re.sub(r'[（(]\s*[)）]', "", t)
     return t.strip()
 def _order_playlist(videos, sel_order=None):
     """连续播放排序, 返回排好序的视频列表.
     videos: 已按可见性过滤的视频 (只要视频, 不要照片).
     sel_order: {vid: 勾选序号} (手动选片时传, 先勾的序号小); 不传则组间按最新在前.
-    规则 (用户确认): 先按底名把上下集归成一组; 组和组之间按勾选顺序 (没传 sel_order 就按最新在前);
-    组内按上->中->下 (勾选顺序在组里不算数); 没上下集标记的视频自己一组.
+    规则 (用户确认): 先按底名把同名视频归成一组; 组和组之间按勾选顺序 (没传 sel_order 就按最新在前);
+    组内按序号排: 上->中->下, 或字母 A->B->C (不分大小写), 或数字 1->2->3 (勾选顺序在组里不算数);
+    没序号标记的视频自己一组.
     """
     from collections import OrderedDict
     groups = OrderedDict()
@@ -273,10 +315,7 @@ def _order_playlist(videos, sel_order=None):
     ordered = sorted(groups.items(), key=group_key, reverse=(sel_order is None))
     out = []
     for _, vs in ordered:
-        def rank(v):
-            r = _part_rank(v.get("title", ""))
-            return -1 if r is None else r
-        out.extend(sorted(vs, key=rank))
+        out.extend(sorted(vs, key=lambda v: _seq_key(v.get("title", ""))))
     return out
 
 def fmt_size(n):
