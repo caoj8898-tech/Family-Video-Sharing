@@ -19,6 +19,9 @@ THUMBS_DIR = os.path.join(DATA, "thumbs")
 CONFIG_PATH = os.path.join(DATA, "config.json")
 VIDEOS_JSON = os.path.join(DATA, "videos.json")
 WATCHLOG_JSON = os.path.join(DATA, "watchlog.json")
+# 上传日志 (v1.46): 每次上传成功/失败记一行, 管理菜单里临时查看, 出问题好查.
+# 不进升级备份 (升级只备 config/videos/watchlog/tunnel 四个小文件), 只留最近几百条.
+UPLOAD_LOG_JSONL = os.path.join(DATA, "upload-log.jsonl")
 os.makedirs(VIDEOS_DIR, exist_ok=True)
 os.makedirs(THUMBS_DIR, exist_ok=True)
 
@@ -181,6 +184,40 @@ def save_watchlog(w):
 BEIJING_TZ = timezone(timedelta(hours=8))
 def beijing_now():
     return datetime.now(timezone.utc).astimezone(BEIJING_TZ)
+
+def log_upload(filename, size, ok, stage, error=""):
+    # 上传日志记一行; 写日志失败绝不能影响上传本身.
+    try:
+        os.makedirs(DATA, exist_ok=True)
+        rec = {"t": beijing_now().strftime("%Y-%m-%d %H:%M:%S"),
+               "name": str(filename or "")[:200],
+               "size": int(size or 0), "ok": bool(ok),
+               "stage": str(stage or "")[:60],
+               "error": str(error or "")[:300]}
+        with open(UPLOAD_LOG_JSONL, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        # 只留最近 300 条: 文件大了就截尾重写
+        if os.path.getsize(UPLOAD_LOG_JSONL) > 512 * 1024:
+            with open(UPLOAD_LOG_JSONL, encoding="utf-8") as f:
+                lines = f.readlines()[-300:]
+            with open(UPLOAD_LOG_JSONL, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+    except Exception:
+        pass
+
+def read_upload_log(limit=200):
+    out = []
+    try:
+        with open(UPLOAD_LOG_JSONL, encoding="utf-8") as f:
+            lines = f.readlines()[-limit:]
+        for ln in reversed(lines):
+            try:
+                out.append(json.loads(ln))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
 
 def migrate_tz_once():
     # 一次性迁移: v1.28 之前存的时间都是服务器本地时间 (DD 是 UTC),
@@ -1970,16 +2007,20 @@ def upload():
             ext = os.path.splitext(f.filename)[1].lower()
             if ext not in ALLOWED_EXT:
                 msg = f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"
+                log_upload(f.filename, 0, False, "single", f"不支持 {ext}")
             else:
                 vid = uuid.uuid4().hex[:12]
                 tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
                 f.save(tmp_path)
+                up_size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
                 vid2, err = process_upload_file(tmp_path, f.filename, title,
                                                 request.form.get("tag", "").strip(),
                                                 request.form.getlist("vis"))
                 if err:
                     msg = err
+                    log_upload(f.filename, up_size, False, "single", err)
                 else:
+                    log_upload(f.filename, up_size, True, "single")
                     return redirect(f"/play/{vid2}")
     tag_opts = "".join(f'<option value="{x}">' for x in load_tags())
     _members = member_names()
@@ -2001,13 +2042,27 @@ def upload():
     (function(){{
       var form = document.getElementById('upform');
       if(!form || !window.fetch || !window.FormData) return;
+      // 本页这一轮已经传成功的文件 (文件名+大小+修改时间认人):
+      // 一批里某个失败后重点开始, 只补传失败的, 已成功的不重复传 (v1.46)
+      var doneKeys = {{}};
+      function fileKey(f){{ return f.name + '|' + f.size + '|' + (f.lastModified || 0); }}
       form.addEventListener('submit', function(ev){{
         var files = document.getElementById('upfile').files;
         if(!files || !files.length) return;
         ev.preventDefault();
         var btn = document.getElementById('upbtn'), prog = document.getElementById('upprog'),
             bar = document.getElementById('upbar'), txt = document.getElementById('uptext');
-        btn.disabled = true; prog.style.display = 'block';
+        var pending = [], skipped = 0;
+        for(var k=0;k<files.length;k++){{
+          if(doneKeys[fileKey(files[k])]) skipped++;
+          else pending.push(files[k]);
+        }}
+        prog.style.display = 'block';
+        if(!pending.length){{
+          txt.textContent = '已全部上传成功，不用重复传。';
+          return;
+        }}
+        btn.disabled = true;
         // 上传时屏幕常亮: 息屏会挂起页面脚本, 分片链就断了; 传完/失败自动放开
         var wakeLock = null;
         function keepAwake(){{
@@ -2027,65 +2082,82 @@ def upload():
         var vis = [];
         document.querySelectorAll('input[name=vis]:checked').forEach(function(c){{ vis.push(c.value); }});
         var titleOne = document.getElementById('uptitle').value;
-        var done = 0, failed = 0, firstUrl = null;
-        // 单个文件分片上传 (按分片上传第一版 v1.14: 5MB 一片, 一片接一片顺序传, 传完拼起来)
+        var done = 0, failedList = [], firstUrl = null;
+        function sleep(ms){{ return new Promise(function(res){{ setTimeout(res, ms); }}); }}
+        // 失败也记进服务器上传日志 (管理 -> 上传日志), 出问题好查; 记不上就算了, 不影响上传
+        function reportFail(file, stage, msg){{
+          try{{
+            var fd = new FormData();
+            fd.append('filename', file.name); fd.append('size', file.size);
+            fd.append('stage', stage); fd.append('error', msg);
+            fetch(prefix + '/upload/log', {{method:'POST', body:fd}}).catch(function(){{}});
+          }}catch(e){{}}
+        }}
+        // 单个文件分片上传 (5MB 一片顺序传); 某一片抖一下自动重试, 一个文件失败不连累后面的 (v1.46)
         function uploadOne(file, idx, totalFiles){{
           var uid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(36).slice(2));
           var total = Math.max(1, Math.ceil(file.size / CHUNK));
-          function setProg(i){{
+          function setProg(i, note){{
             var pct = Math.round(i/total*100);
             bar.style.width = pct + '%';
-            txt.textContent = '正在传第 ' + (idx+1) + '/' + totalFiles + ' 个：' + file.name + ' ' + pct + '% (' + i + '/' + total + ' 片)';
+            txt.textContent = '正在传第 ' + (idx+1) + '/' + totalFiles + ' 个：' + file.name + ' ' + pct + '% (' + i + '/' + total + ' 片)' + (note || '');
           }}
           setProg(0);
-          var chain = Promise.resolve();
-          for(var i=0;i<total;i++){{
-            (function(i){{
-              chain = chain.then(function(){{
-                var fd = new FormData();
-                fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
-                fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
-                return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
-                  if(!r.ok) throw new Error(file.name + ' 第 ' + (i+1) + ' 片传失败 (HTTP ' + r.status + ')');
-                  return r.json();
-                }}).then(function(){{ setProg(i+1); }});
-              }});
-            }})(i);
+          function sendChunk(i, attempt){{
+            var fd = new FormData();
+            fd.append('uid', uid); fd.append('idx', i); fd.append('total', total);
+            fd.append('chunk', file.slice(i*CHUNK, (i+1)*CHUNK), 'chunk');
+            return fetch(prefix + '/upload/chunk', {{method:'POST', body:fd}}).then(function(r){{
+              if(!r.ok) throw new Error('第 ' + (i+1) + ' 片服务器返回 HTTP ' + r.status);
+              return r.json();
+            }}).then(function(){{ setProg(i+1); }}).catch(function(e){{
+              if(attempt < 3){{
+                setProg(i, '，第 ' + (i+1) + ' 片没传过去，自动重试…');
+                return sleep(attempt * 1000).then(function(){{ return sendChunk(i, attempt + 1); }});
+              }}
+              throw new Error('第 ' + (i+1) + '/' + total + ' 片重试 3 次都没传过去（' + e.message + '）');
+            }});
           }}
+          var chain = Promise.resolve();
+          for(var i=0;i<total;i++){{ (function(i){{ chain = chain.then(function(){{ return sendChunk(i, 1); }}); }})(i); }}
           return chain.then(function(){{
             txt.textContent = '正在拼 ' + file.name + '…';
             var fd = new FormData();
             fd.append('uid', uid); fd.append('filename', file.name); fd.append('total', total);
-            fd.append('title', (totalFiles === 1) ? titleOne : '');
+            fd.append('title', (files.length === 1) ? titleOne : '');
             fd.append('tag', tag);
             vis.forEach(function(v){{ fd.append('vis', v); }});
             return fetch(prefix + '/upload/complete', {{method:'POST', body:fd}});
-          }}).then(function(r){{ return r.json().then(function(j){{ return {{r:r, j:j}}; }}); }}).then(function(o){{
-            if(o.j && o.j.ok){{ done++; if(!firstUrl) firstUrl = o.j.url; }}
-            else {{ failed++; txt.textContent = file.name + ' 失败：' + ((o.j && o.j.error) || ('HTTP ' + o.r.status)); }}
+          }}).then(function(r){{
+            return r.text().then(function(t){{
+              var j = null;
+              try{{ j = JSON.parse(t); }}catch(e){{}}
+              if(!j) throw new Error('拼文件时服务器返回 HTTP ' + r.status + '，没给结果');
+              if(!j.ok) throw new Error(j.error || ('服务器返回 HTTP ' + r.status));
+              done++; doneKeys[fileKey(file)] = 1;
+              if(!firstUrl) firstUrl = j.url;
+            }});
+          }}).catch(function(e){{
+            failedList.push(file.name + '：' + e.message);
+            reportFail(file, 'client', e.message);
           }});
         }}
         var seq = Promise.resolve();
-        for(var f=0; f<files.length; f++){{
-          (function(f){{ seq = seq.then(function(){{ return uploadOne(files[f], f, files.length); }}); }})(f);
-        }}
+        for(var f=0; f<pending.length; f++){{ (function(f){{ seq = seq.then(function(){{ return uploadOne(pending[f], f, pending.length); }}); }})(f); }}
         seq.then(function(){{
           releaseAwake();
-          if(failed === 0){{
+          if(failedList.length === 0){{
             if(files.length === 1 && firstUrl){{ location.href = firstUrl; }}
-            else {{ txt.textContent = '全部传完：' + done + ' 个成功。正在回首页…'; setTimeout(function(){{ location.href = prefix + '/'; }}, 800); }}
+            else {{ txt.textContent = '全部传完：' + done + ' 个成功' + (skipped ? '，' + skipped + ' 个之前已传好跳过' : '') + '。正在回首页…'; setTimeout(function(){{ location.href = prefix + '/'; }}, 800); }}
           }} else {{
-            txt.textContent = '传完：' + done + ' 个成功，' + failed + ' 个失败（失败的可以重新选再传）。';
+            txt.textContent = '传完：' + done + ' 个成功' + (skipped ? '，' + skipped + ' 个之前已传好跳过' : '') + '，' + failedList.length + ' 个失败（' + failedList.join('；') + '）。再点开始上传，只补传失败的，已成功的不重复传。';
             btn.disabled = false;
-            if(done > 0) setTimeout(function(){{ location.href = prefix + '/'; }}, 2000);
           }}
-        }}).catch(function(e){{
-          releaseAwake();
-          txt.textContent = '上传失败：' + e.message + '，请重试（网络断了可以重新点开始上传）。'; btn.disabled = false;
         }});
       }});
     }})();
     </script>"""
+
     return page("上传视频", body)
 
 # ---- 分片上传 (按第一版 v1.14 重写): 一片 5MB, 顺序传, 拼完原样保存 ----
@@ -2121,11 +2193,13 @@ def upload_complete():
         return jsonify({"ok": False, "error": "参数不对"}), 400
     ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_EXT:
+        log_upload(filename, 0, False, "complete", f"不支持 {ext}")
         return jsonify({"ok": False, "error": f"不支持 {ext}，请传 MP4 / MOV / WebM / M4V / HEIC。"}), 400
     d = os.path.join(TMP_DIR, uid)
     parts = sorted([p for p in os.listdir(d)] if os.path.isdir(d) else [])
     if not parts:
         shutil.rmtree(d, ignore_errors=True)
+        log_upload(filename, 0, False, "complete", "还没收到任何分片")
         return jsonify({"ok": False, "error": "还没收到任何分片，请重新上传。"}), 400
     # 按序号拼起来, 缺片就报错. 有总片数时按总数核对 (半截片也拦得住); 没给总片数就只验片号连续.
     idxs = []
@@ -2141,9 +2215,11 @@ def upload_complete():
     if total > 0:
         if sorted(idxs) != list(range(total)):
             shutil.rmtree(d, ignore_errors=True)
+            log_upload(filename, 0, False, "complete", f"分片不完整: 收到 {len(idxs)}/{total} 片")
             return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
     elif sorted(idxs) != list(range(len(idxs))):
         shutil.rmtree(d, ignore_errors=True)
+        log_upload(filename, 0, False, "complete", f"分片不完整: 收到 {len(idxs)} 片但序号不连续")
         return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
     vid = uuid.uuid4().hex[:12]
     tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
@@ -2153,16 +2229,32 @@ def upload_complete():
                 with open(os.path.join(d, f"{i}.part"), "rb") as pf:
                     shutil.copyfileobj(pf, out)
     except Exception as e:
+        log_upload(filename, 0, False, "assemble", f"拼文件失败: {e}")
         return jsonify({"ok": False, "error": f"拼文件失败: {e}"}), 500
     finally:
         shutil.rmtree(d, ignore_errors=True)
+    up_size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
     vid2, err = process_upload_file(tmp_path, filename,
                                     request.form.get("title", "").strip(),
                                     request.form.get("tag", "").strip(),
                                     request.form.getlist("vis"))
     if err:
+        log_upload(filename, up_size, False, "process", err)
         return jsonify({"ok": False, "error": err}), 400
+    log_upload(filename, up_size, True, "complete")
     return jsonify({"ok": True, "url": f"{secret_prefix()}/play/{vid2}"})
+
+@app.route("/upload/log", methods=["POST"])
+@admin_required
+def upload_log_report():
+    # 上传页把客户端那边的失败报上来记日志 (哪一片没传过去之类, 服务器自己看不到)
+    try:
+        size = int(request.form.get("size", "0"))
+    except Exception:
+        size = 0
+    log_upload(request.form.get("filename", ""), size, False,
+               request.form.get("stage", "client"), request.form.get("error", ""))
+    return jsonify({"ok": True})
 
 
 @app.route("/admin")
@@ -2180,6 +2272,7 @@ def admin_home():
     <a class="mitem" href="/admin/tags"><b>标签管理</b><span>自己建标签，没填标签的视频都归到大类</span></a>
     <a class="mitem" href="/admin/members"><b>成员管理</b><span>给家里人建名字和密码；删人、改密码后那人立刻进不来</span></a>
     <a class="mitem" href="/admin/watchlog"><b>观看日志</b><span>看每个人看了哪些视频、看到哪里、有没有看完</span></a>
+    <a class="mitem" href="/admin/uploadlog"><b>上传日志</b><span>每次上传成功失败都记一行，出问题查这里</span></a>
     <a class="mitem" href="/admin/backup"><b>备份数据</b><span>下载到手机/电脑，或存在服务器指定目录</span></a>
     <a class="mitem" href="/admin/settings"><b>系统设置</b><span>改名字、改管理密码、改域名端口、开关下载</span></a>
     <a class="mitem" href="/admin/migrate"><b>迁移备份</b><span>导出整包、导入恢复、换服务器</span></a>
@@ -2438,6 +2531,36 @@ def admin_visibility():
     {rows or '<div class="empty">还没有视频。</div>'}
     <p><button class="btn big">保存 {cur} 的可见范围</button></p></form>"""
     return page("成员可见", body)
+
+@app.route("/admin/uploadlog", methods=["GET", "POST"])
+@admin_required
+def admin_uploadlog():
+    # 上传日志 (v1.46): 每次上传成功/失败一行, 最新在前, 临时查看用.
+    # 不进升级备份, 只留最近几百条自动清理; 可以手动清空.
+    if request.method == "POST" and request.form.get("action") == "clear":
+        try:
+            os.remove(UPLOAD_LOG_JSONL)
+        except Exception:
+            pass
+        return redirect("/admin/uploadlog")
+    def _esc(s):
+        return (str(s or "").replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+    stage_names = {"complete": "分片拼完", "assemble": "拼文件", "process": "处理",
+                   "single": "直接上传", "client": "手机端"}
+    rows = ""
+    for r in read_upload_log(200):
+        ok = r.get("ok")
+        badge = '<span class="tag">成功</span>' if ok else '<span class="tag" style="background:#7f1d1d;color:#fecaca">失败</span>'
+        err = f"<br><span class=\"muted\">{_esc(r.get('error'))}</span>" if r.get("error") else ""
+        rows += (f"<div class=\"vrow\"><div>{badge} <b>{_esc(r.get('name'))}</b><br>"
+                 f"<span class=\"muted\">{_esc(r.get('t'))} · {fmt_size(r.get('size') or 0)} · "
+                 f"{_esc(stage_names.get(r.get('stage'), r.get('stage')))}</span>{err}</div></div>")
+    body = f"""<a class="back" href="/admin">← 回管理</a><h1>上传日志</h1>
+    <p class="muted">每次上传成功失败都记一行，最新在前。只留最近几百条，旧的自动清；升级备份不带这个日志，就是临时查看用。出问题把这一页截图发我就能查。</p>
+    {rows or '<div class="empty">还没有上传记录。传一个视频，这里就会记一行。</div>'}
+    <form method="post" style="margin-top:16px"><input type="hidden" name="action" value="clear"><button class="btn small ghost">清空日志</button></form>"""
+    return page("上传日志", body)
 
 @app.route("/admin/watchlog")
 @admin_required
