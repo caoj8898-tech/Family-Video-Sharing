@@ -127,12 +127,28 @@ def load_config():
     c.setdefault("seen", {})
     return c
 
+# 数据文件保存锁 (v1.47): 服务器多线程, 几个人同时看视频时观看日志每 10 秒各报一次,
+# 两个保存撞在一起写同一个临时文件会把 JSON 写串 (2026-12-12 观看日志损坏就是这么来的).
+# 保存统一走这里: 加锁 + 每人一份临时文件 + 原子替换.
+_DATA_LOCK = threading.RLock()
+
+def _atomic_write_json(path, obj):
+    tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
 def save_config(c):
     os.makedirs(DATA, exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(c, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, CONFIG_PATH)
+    with _DATA_LOCK:
+        _atomic_write_json(CONFIG_PATH, c)
     try:
         os.chmod(CONFIG_PATH, 0o600)
     except Exception:
@@ -149,10 +165,8 @@ def load_videos():
     return []
 
 def save_videos(v):
-    tmp = VIDEOS_JSON + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(v, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, VIDEOS_JSON)
+    with _DATA_LOCK:
+        _atomic_write_json(VIDEOS_JSON, v)
 
 def load_watchlog():
     # 观看日志: {成员名: {视频 id: {watched 累计看的秒数, position 看到的最远秒数,
@@ -162,6 +176,25 @@ def load_watchlog():
         try:
             with open(WATCHLOG_JSON, "r", encoding="utf-8") as f:
                 return json.load(f)
+        except Exception:
+            pass
+        # 文件写串了 (多出一截) 也尽量救: 把里面能读出的每一段记录合并起来 (v1.47),
+        # 下次保存就写回干净文件, 不会整本日志变空.
+        try:
+            raw = open(WATCHLOG_JSON, encoding="utf-8").read().strip()
+            dec = json.JSONDecoder()
+            merged = {}
+            while raw:
+                try:
+                    obj, end = dec.raw_decode(raw)
+                except Exception:
+                    break
+                if isinstance(obj, dict):
+                    for member, vids in obj.items():
+                        if isinstance(vids, dict):
+                            merged.setdefault(member, {}).update(vids)
+                raw = raw[end:].strip()
+            return merged
         except Exception:
             return {}
     return {}
@@ -174,10 +207,8 @@ def save_watchlog(w):
             return
     except Exception:
         pass
-    tmp = WATCHLOG_JSON + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(w, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, WATCHLOG_JSON)
+    with _DATA_LOCK:
+        _atomic_write_json(WATCHLOG_JSON, w)
 
 # 所有显示给用户看的时间都固定用北京时间 (UTC+8), 不管服务器在哪个时区.
 # DD 服务器是 UTC, 直接用 datetime.now() 会比北京时间慢 8 小时, 看着像美国时间.
@@ -774,7 +805,7 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <link rel="apple-touch-icon" href="/static/icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>{{ title }} - {{ site_name }}</title>
-<script>(function(){try{var q=new URLSearchParams(location.search).get('theme');var s=q||localStorage.getItem('fv-theme');var h=new Date().getHours();var t=(s==='light'||s==='dark')?s:((h>=7&&h<18)?'light':'dark');document.documentElement.setAttribute('data-theme',t);if(q){localStorage.setItem('fv-theme',q);}}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
+<script>(function(){try{var now=new Date();var h=now.getHours();var auto=(h>=7&&h<18)?'light':'dark';function nextBoundary(d){var c=[new Date(d.getFullYear(),d.getMonth(),d.getDate(),7,0,0),new Date(d.getFullYear(),d.getMonth(),d.getDate(),18,0,0),new Date(d.getFullYear(),d.getMonth(),d.getDate()+1,7,0,0)];for(var i=0;i<c.length;i++){if(c[i]>d)return c[i].getTime();}return c[2].getTime();}window.__fvNextBoundary=nextBoundary;var q=new URLSearchParams(location.search).get('theme');var s=localStorage.getItem('fv-theme');var until=parseInt(localStorage.getItem('fv-theme-until')||'0',10);var t=auto;if(q==='light'||q==='dark'){t=q;localStorage.setItem('fv-theme',q);localStorage.setItem('fv-theme-until',String(nextBoundary(now)));}else if((s==='light'||s==='dark')&&until>now.getTime()){t=s;}else{localStorage.removeItem('fv-theme');localStorage.removeItem('fv-theme-until');}document.documentElement.setAttribute('data-theme',t);}catch(e){document.documentElement.setAttribute('data-theme','dark');}})();</script>
 <link rel="stylesheet" href="/static/style.css?v={{ version }}"></head>
 <body><header class="top"><button class="menu-btn" id="menuBtn" type="button" onclick="toggleMenu(event)" aria-label="菜单">☰</button><a class="brand" href="/">▶ {{ site_name }}</a><button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="切换深色/浅色">☽</button>
 <nav class="navmenu" id="navMenu" style="display:none">{% if is_admin %}<a href="/upload">上传视频</a><a href="/admin">管理</a><a href="/admin/migrate">迁移备份</a>{% endif %}{% if is_login %}<a href="/logout">退出</a>{% endif %}</nav></header>
@@ -784,9 +815,9 @@ BASE_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 function applyThemeLabel(){var b=document.getElementById('themeBtn');if(!b)return;var t=document.documentElement.getAttribute('data-theme');b.textContent=(t==='light')?'\u263d':'\u2600';b.title=(t==='light')?'切到晚上模式':'切到白天模式';b.setAttribute('aria-label',b.title);var m=document.getElementById('themeColor');if(m)m.setAttribute('content',t==='light'?'#f3f4f6':'#111827');}
 function toggleMenu(e){if(e)e.stopPropagation();var m=document.getElementById('navMenu');if(!m)return;m.style.display=(m.style.display==='block')?'none':'block';}
 document.addEventListener('click',function(e){var m=document.getElementById('navMenu');var b=document.getElementById('menuBtn');if(m&&m.style.display==='block'&&e.target!==m&&!m.contains(e.target)&&e.target!==b&&!(b&&b.contains(e.target))){m.style.display='none';}});
-function toggleTheme(){var t=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',t);try{localStorage.setItem('fv-theme',t);}catch(e){}applyThemeLabel();}
-function autoTheme(){try{if(localStorage.getItem('fv-theme'))return;var h=new Date().getHours();document.documentElement.setAttribute('data-theme',(h>=7&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
-applyThemeLabel();setInterval(autoTheme,600000);
+function toggleTheme(){var t=document.documentElement.getAttribute('data-theme')==='light'?'dark':'light';document.documentElement.setAttribute('data-theme',t);try{localStorage.setItem('fv-theme',t);localStorage.setItem('fv-theme-until',String(window.__fvNextBoundary?window.__fvNextBoundary(new Date()):0));}catch(e){}applyThemeLabel();}
+function autoTheme(){try{var now=new Date();var until=parseInt(localStorage.getItem('fv-theme-until')||'0',10);if(localStorage.getItem('fv-theme')&&until>now.getTime())return;localStorage.removeItem('fv-theme');localStorage.removeItem('fv-theme-until');var h=now.getHours();document.documentElement.setAttribute('data-theme',(h>=7&&h<18)?'light':'dark');applyThemeLabel();}catch(e){}}
+applyThemeLabel();setInterval(autoTheme,60000);
 if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(()=>{});}</script>
 {% if is_login %}<script>setInterval(function(){fetch("{{ prefix }}/api/me").then(function(r){if(r.status===401){location.reload();}}).catch(function(){});},10000);</script>{% endif %}
 {% if is_member %}<script>
@@ -1214,17 +1245,19 @@ def api_watch():
     me = session.get("user", "")
     if not me:
         return jsonify({"ok": True})
-    wl = load_watchlog()
-    mine = wl.get(me, {})
-    rec = mine.get(vid, {"watched": 0, "position": 0, "duration": dur, "finished": False, "last": ""})
-    rec["position"] = max(float(rec.get("position", 0)), pos)
-    rec["watched"] = float(rec.get("watched", 0)) + delta
-    rec["duration"] = dur
-    rec["finished"] = rec["position"] >= dur * 0.95
-    rec["last"] = beijing_now().strftime("%Y-%m-%d %H:%M")
-    mine[vid] = rec
-    wl[me] = mine
-    save_watchlog(wl)
+    # 读-改-写整段加锁 (v1.47): 几个人同时报进度时排队写, 不互相覆盖、不写串文件
+    with _DATA_LOCK:
+        wl = load_watchlog()
+        mine = wl.get(me, {})
+        rec = mine.get(vid, {"watched": 0, "position": 0, "duration": dur, "finished": False, "last": ""})
+        rec["position"] = max(float(rec.get("position", 0)), pos)
+        rec["watched"] = float(rec.get("watched", 0)) + delta
+        rec["duration"] = dur
+        rec["finished"] = rec["position"] >= dur * 0.95
+        rec["last"] = beijing_now().strftime("%Y-%m-%d %H:%M")
+        mine[vid] = rec
+        wl[me] = mine
+        save_watchlog(wl)
     return jsonify({"ok": True})
 
 # ---------- home / play ----------
