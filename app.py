@@ -45,6 +45,26 @@ IMAGE_EXT = {".jpg", ".jpeg"}
 CHUNK_SIZE = 5 * 1024 * 1024
 TMP_DIR = os.path.join(DATA, "tmp")
 
+# 启动时清半成品 (v1.48): 上次处理被掐断留下的 .upload 文件和过期分片目录,
+# 长视频一个就几个 GB, 不清会把磁盘吃光. 启动时没有任务在跑, 删了安全.
+try:
+    for _f in os.listdir(VIDEOS_DIR):
+        if ".upload." in _f:
+            try:
+                os.remove(os.path.join(VIDEOS_DIR, _f))
+            except Exception:
+                pass
+    if os.path.isdir(TMP_DIR):
+        for _d in os.listdir(TMP_DIR):
+            _p = os.path.join(TMP_DIR, _d)
+            try:
+                if os.path.isdir(_p) and time.time() - os.path.getmtime(_p) > 86400:
+                    shutil.rmtree(_p, ignore_errors=True)
+            except Exception:
+                pass
+except Exception:
+    pass
+
 app = Flask(__name__, static_folder=os.path.join(BASE, "static"))
 
 # UUID 前缀: 登录地址是 /<uuid>/... , 没有正确 UUID 的访问一律返回空白 404, 不暴露登录页.
@@ -434,21 +454,76 @@ def make_thumb(path, thumb):
     except Exception:
         return False
 
-def convert_mov_to_mp4(path):
-    """MOV 转 MP4 (H.264 + AAC, faststart, 浏览器都能播). 成功返回新路径, 失败返回 None (保留原 MOV)."""
-    out = os.path.splitext(path)[0] + ".mp4"
+def probe_codecs(path):
+    """看文件里视频/音频是什么编码, 决定要不要真转码. 失败返回 ('','')."""
     try:
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
-                            "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", out],
-                           timeout=600, check=False)
-        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        r = subprocess.run(["ffprobe", "-v", "quiet", "-show_entries", "stream=codec_type,codec_name",
+                            "-of", "csv=p=0", path], capture_output=True, text=True, timeout=20)
+        v = a = ""
+        for line in r.stdout.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) == 2:
+                if parts[1] == "video" and not v:
+                    v = parts[0]
+                elif parts[1] == "audio" and not a:
+                    a = parts[0]
+        return v, a
+    except Exception:
+        return "", ""
+
+def run_ffmpeg(args, duration=0, progress_cb=None):
+    """跑 ffmpeg 并汇报进度百分比 (v1.48 长视频优化).
+    超时按视频时长给足 (时长 6 倍 + 10 分钟), 不再 600 秒一刀切掐断长视频转码."""
+    cmd = ["ffmpeg", "-y", "-v", "error", "-nostats", "-progress", "pipe:1"] + args
+    deadline = time.time() + max(600, duration * 6 + 600)
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except Exception:
+        return False
+    try:
+        for line in p.stdout:
+            if progress_cb and duration > 0 and line.startswith("out_time_ms="):
+                try:
+                    done_s = int(line.strip().split("=", 1)[1]) / 1000000
+                    progress_cb(max(0, min(99, int(done_s / duration * 100))))
+                except Exception:
+                    pass
+            if time.time() > deadline:
+                p.kill()
+                break
+        p.wait(timeout=30)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+        return False
+    return p.returncode == 0
+
+def convert_mov_to_mp4(path, progress_cb=None):
+    """MOV 转 MP4 (faststart, 浏览器都能播). 成功返回新路径, 失败返回 None (保留原 MOV).
+    长视频优化 (v1.48): 里子已是 H.264+AAC 就只换包装 (几秒); HEVC 等才真转码,
+    用 veryfast 档提速, 画质 crf20 基本无损."""
+    out = os.path.splitext(path)[0] + ".mp4"
+    duration = probe(path)
+    vcodec, acodec = probe_codecs(path)
+    attempts = []
+    if vcodec == "h264" and acodec in ("aac", "mp3", ""):
+        attempts.append(["-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                         "-movflags", "+faststart", out])
+    attempts.append(["-i", path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                     "-c:a", "aac", "-movflags", "+faststart", out])
+    for args in attempts:
+        if run_ffmpeg(args, duration, progress_cb) and os.path.exists(out) and os.path.getsize(out) > 0:
             try:
                 os.remove(path)
             except Exception:
                 pass
             return out
-    except Exception:
-        pass
+        try:
+            os.remove(out)
+        except Exception:
+            pass
     return None
 
 
@@ -482,17 +557,15 @@ def is_fragmented_mp4(path):
         return False
     return False
 
-def defragment_mp4(path):
+def defragment_mp4(path, progress_cb=None):
     """分片式 MP4 拼成普通 MP4 (只换包装, 音视频流原样复制, 不重新编码).
     成功返回新路径, 失败/时长对不上返回 None (保留原文件)."""
     out = os.path.splitext(path)[0] + ".defrag.mp4"
     try:
         before = probe(path)
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path,
-                            "-map", "0:v?", "-map", "0:a?", "-c", "copy",
-                            "-movflags", "+faststart", out],
-                           timeout=600, check=False)
-        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 0 \
+        ok = run_ffmpeg(["-i", path, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                         "-movflags", "+faststart", out], before, progress_cb)
+        if ok and os.path.exists(out) and os.path.getsize(out) > 0 \
                 and not is_fragmented_mp4(out):
             after = probe(out)
             if before <= 0 or abs(after - before) <= max(2, before * 0.01):
@@ -548,13 +621,21 @@ def make_photo_thumb(jpg_path, thumb):
         except Exception:
             return False
 
-def process_upload_file(path, orig_filename, title, tag, vis_list):
+def process_upload_file(path, orig_filename, title, tag, vis_list, progress_cb=None):
     """上传后的统一处理: 转码 (MOV->MP4 / HEIC->JPEG) -> 封面 -> 建视频记录 -> 推送提醒.
     返回 (vid, error); 成功时 error 为空."""
     ext = os.path.splitext(orig_filename)[1].lower()
     kind = "photo" if ext in (".heic", ".heif") else "video"
+    # 磁盘保护 (v1.48): 处理时原文件和新文件同时在, 至少要留出文件大小 1.2 倍空余
+    try:
+        _size = os.path.getsize(path)
+        _free = shutil.disk_usage(DATA).free
+        if _free < _size * 1.2:
+            return None, f"服务器磁盘空间不够: 文件 {_size // 1048576}MB, 只剩 {_free // 1048576}MB, 先删几个旧视频再传。"
+    except Exception:
+        pass
     if ext == ".mov":
-        new_path = convert_mov_to_mp4(path)
+        new_path = convert_mov_to_mp4(path, progress_cb)
         if new_path:
             path = new_path
             ext = ".mp4"
@@ -571,7 +652,7 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
     elif ext == ".mp4" and is_fragmented_mp4(path):
         # 下载的那种分片式 MP4: 拼成普通 MP4 再存, 不然播放器时长显示错、拖进度不准.
         # 普通 MP4 按分片上传第一版 (v1.14) 原样保存, 不重混、不转码.
-        new_path = defragment_mp4(path)
+        new_path = defragment_mp4(path, progress_cb)
         if new_path:
             path = new_path
     vid = uuid.uuid4().hex[:12]
@@ -606,9 +687,10 @@ def process_upload_file(path, orig_filename, title, tag, vis_list):
          "created": beijing_now().strftime("%Y-%m-%d %H:%M"), "thumb": thumb_name if has_thumb else "",
          "visible_to": [x for x in (vis_list or []) if x in member_names()],
          "kind": kind}
-    vs = load_videos()
-    vs.append(v)
-    save_videos(vs)
+    with _DATA_LOCK:
+        vs = load_videos()
+        vs.append(v)
+        save_videos(vs)
     _vt = v.get("visible_to") or []
     if _vt:
         notify_new_video(vid, _title, _vt)
@@ -2167,9 +2249,38 @@ def upload():
               try{{ j = JSON.parse(t); }}catch(e){{}}
               if(!j) throw new Error('拼文件时服务器返回 HTTP ' + r.status + '，没给结果');
               if(!j.ok) throw new Error(j.error || ('服务器返回 HTTP ' + r.status));
+              return j;
+            }});
+          }}).then(function(j){{
+            // 后台处理 (v1.48): 拼完服务器立刻回话, 转码在后台跑, 这里每 2 秒问一次结果.
+            // 关页面也不影响, 处理完视频自动出现在首页.
+            if(!j.processing){{
               done++; doneKeys[fileKey(file)] = 1;
               if(!firstUrl) firstUrl = j.url;
-            }});
+              return;
+            }}
+            var started = Date.now(), lastPct = 0;
+            function poll(){{
+              var waited = Math.round((Date.now() - started) / 1000);
+              txt.textContent = '文件已传完，服务器正在处理 ' + file.name + (lastPct ? '，已处理 ' + lastPct + '%' : '') + '（已等 ' + waited + ' 秒）。可以关掉页面，处理完自动出现在首页。';
+              return fetch(prefix + '/upload/status?job=' + encodeURIComponent(j.job)).then(function(r){{
+                return r.json();
+              }}).then(function(s){{
+                if(s.progress) lastPct = s.progress;
+                if(s.state === 'done'){{
+                  done++; doneKeys[fileKey(file)] = 1;
+                  if(!firstUrl) firstUrl = s.url;
+                  return;
+                }}
+                if(s.state === 'error' || s.state === 'unknown') throw new Error(s.error || '处理失败');
+                if(waited > 7200) throw new Error('处理超过 2 小时还没好，去首页和上传日志看看结果');
+                return sleep(2000).then(poll);
+              }}).catch(function(e){{
+                if(e && e.message && (e.message.indexOf('处理') === 0)) throw e;
+                return sleep(3000).then(poll);
+              }});
+            }}
+            return poll();
           }}).catch(function(e){{
             failedList.push(file.name + '：' + e.message);
             reportFail(file, 'client', e.message);
@@ -2254,6 +2365,16 @@ def upload_complete():
         shutil.rmtree(d, ignore_errors=True)
         log_upload(filename, 0, False, "complete", f"分片不完整: 收到 {len(idxs)} 片但序号不连续")
         return jsonify({"ok": False, "error": "分片不完整，请重新上传。"}), 400
+    # 磁盘保护 (v1.48): 拼文件 + 处理要同时放下几份, 空间不够提前说清, 别拼一半失败
+    try:
+        _parts_size = sum(os.path.getsize(os.path.join(d, p)) for p in parts)
+        _free = shutil.disk_usage(DATA).free
+        if _free < _parts_size * 2.2:
+            shutil.rmtree(d, ignore_errors=True)
+            log_upload(filename, _parts_size, False, "complete", "磁盘空间不够")
+            return jsonify({"ok": False, "error": f"服务器磁盘空间不够: 文件 {_parts_size // 1048576}MB, 只剩 {_free // 1048576}MB, 先删几个旧视频再传。"}), 400
+    except Exception:
+        pass
     vid = uuid.uuid4().hex[:12]
     tmp_path = os.path.join(VIDEOS_DIR, vid + ".upload" + ext)
     try:
@@ -2267,15 +2388,51 @@ def upload_complete():
     finally:
         shutil.rmtree(d, ignore_errors=True)
     up_size = os.path.getsize(tmp_path) if os.path.exists(tmp_path) else 0
-    vid2, err = process_upload_file(tmp_path, filename,
-                                    request.form.get("title", "").strip(),
-                                    request.form.get("tag", "").strip(),
-                                    request.form.getlist("vis"))
-    if err:
-        log_upload(filename, up_size, False, "process", err)
-        return jsonify({"ok": False, "error": err}), 400
-    log_upload(filename, up_size, True, "complete")
-    return jsonify({"ok": True, "url": f"{secret_prefix()}/play/{vid2}"})
+    # 后台处理 (v1.48): MOV 转码/分片 MP4 整理可能要几分钟, 隧道等约 100 秒就报 524.
+    # 拼完立刻回话, 处理放后台线程, 页面轮询 /upload/status 问结果; 关页面也不影响.
+    job_id = uuid.uuid4().hex[:16]
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {"state": "processing", "url": "", "error": "", "progress": 0}
+        # 只留最近 50 个任务状态, 防内存慢慢涨
+        while len(_JOBS) > 50:
+            _JOBS.pop(next(iter(_JOBS)))
+    title = request.form.get("title", "").strip()
+    tag = request.form.get("tag", "").strip()
+    vis = request.form.getlist("vis")
+    prefix = secret_prefix()
+    def _progress(pct):
+        with _JOBS_LOCK:
+            if job_id in _JOBS:
+                _JOBS[job_id]["progress"] = pct
+    def _run():
+        try:
+            vid2, err = process_upload_file(tmp_path, filename, title, tag, vis, _progress)
+        except Exception as e:
+            vid2, err = None, f"处理失败: {e}"
+        if err:
+            log_upload(filename, up_size, False, "process", err)
+            state = {"state": "error", "url": "", "error": err, "progress": 0}
+        else:
+            log_upload(filename, up_size, True, "complete")
+            state = {"state": "done", "url": f"{prefix}/play/{vid2}", "error": "", "progress": 100}
+        with _JOBS_LOCK:
+            _JOBS[job_id] = state
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"ok": True, "processing": True, "job": job_id})
+
+_JOBS = {}
+_JOBS_LOCK = threading.Lock()
+
+@app.route("/upload/status")
+@admin_required
+def upload_status():
+    job = (request.args.get("job") or "").strip()
+    with _JOBS_LOCK:
+        st = _JOBS.get(job)
+    if not st:
+        return jsonify({"ok": True, "state": "unknown",
+                        "error": "处理状态找不到了（服务可能重启过），去首页看看视频在不在，不在就重新上传。"})
+    return jsonify({"ok": True, **st})
 
 @app.route("/upload/log", methods=["POST"])
 @admin_required
